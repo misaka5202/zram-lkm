@@ -30,19 +30,27 @@
  * instruction, with a trampoline holding the displaced instruction plus a
  * branch back. The trampoline is allocated next to the target because with
  * VA_BITS=39 the general vmalloc area sits tens of GB away from kernel text
- * (measured ~95GB on this device) and b only reaches +/-128MB. If no page near
- * enough is available, or the first instruction is PC-relative and would need
- * relocation, the module refuses to hook rather than guess -- a wrong
- * trampoline writes garbage into live kernel text.
+ * (measured ~95GB on this device) and b only reaches +/-128MB.
+ *
+ * The displaced instruction is relocated when it is PC-relative: ADR/ADRP,
+ * LDR-literal, B/BL, CBZ/CBNZ and TBZ/TBNZ, each within its own reach. This is
+ * what makes android16 work -- its zcomp_available_show() opens with an ADRP to
+ * reach backends[], which changed from an array of char pointers to an array of
+ * ops pointers, so refusing PC-relative displacements meant refusing the hook
+ * on every 6.12 kernel. Anything we cannot relocate still makes the module
+ * refuse rather than guess: a wrong trampoline writes garbage into live kernel
+ * text.
  */
 
 #include <linux/crypto.h>
 #include <linux/init.h>
+#include <linux/jiffies.h>
 #include <linux/kprobes.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/vmalloc.h>
@@ -136,8 +144,14 @@ static void *zl_alloc_near(unsigned long near, size_t size)
 	}
 
 	{
+		/*
+		 * 从近到远试。头两档是给"窄量程"首指令留的：adr / ldr-literal
+		 * 只能挪 ±1MB、tbz 只有 ±32KB，先在这些距离上找洞，搬不动才
+		 * 退到远处的窗口（那时重定位会失败并明确拒绝）。
+		 */
 		static const unsigned long edges[] = {
-			SZ_4M, SZ_16M, SZ_64M, ZL_REACH - SZ_16M,
+			SZ_32K, SZ_1M, SZ_4M, SZ_16M, SZ_64M,
+			ZL_REACH - SZ_16M,
 		};
 		unsigned int k;
 
@@ -206,21 +220,91 @@ static bool zl_reachable(unsigned long from, unsigned long to)
 }
 
 /*
- * 只搬一条指令，且只接受与位置无关的。
- * adr/adrp/ldr 字面量/b/bl/cbz/tbz 都带 PC 相对偏移，搬走就错，拒绝。
+ * 取 `bits` 位有符号字段。
+ *
+ * 必须先过 s32 再拉宽：`v << (32 - bits)` 是在 u32 里移的，符号位落在 bit31，
+ * 直接转 s64 会零扩展成正数（负数立即数全部读错）。
  */
-static bool zl_insn_relocatable(u32 insn)
+static long zl_sext(u32 v, unsigned int bits)
 {
-	if ((insn & 0x1F000000) == 0x10000000)	/* adr / adrp */
+	s32 x = (s32)(v << (32 - bits));
+
+	return (long)(x >> (32 - bits));
+}
+
+/*
+ * ADR / ADRP。立即数是 immhi:immlo 拼出来的 21 位有符号数，两段不连续
+ * （23:5 与 30:29）。单位不同：adr 是字节（±1MB），adrp 是页（±4GB），所以
+ * 由调用方决定传字节差还是页差。
+ *
+ * 为什么必须处理 adrp：android16 的 zcomp_available_show() 第一句就是 adrp
+ * （backends[] 从 char* 数组变成了 ops* 数组，不能再 adr 够到）。
+ */
+static bool zl_reloc_pcpage(u32 insn, long adj, u32 *out)
+{
+	long imm = zl_sext((((insn >> 5) & 0x7FFFF) << 2) |
+			   ((insn >> 29) & 0x3), 21);
+	long nimm = imm - adj;
+
+	if (nimm < -(1L << 20) || nimm > (1L << 20) - 1)
 		return false;
-	if ((insn & 0x7C000000) == 0x14000000)	/* b / bl */
+
+	*out = (insn & ~((0x7FFFFu << 5) | (0x3u << 29))) |
+	       ((((u32)nimm >> 2) & 0x7FFFFu) << 5) |
+	       (((u32)nimm & 0x3u) << 29);
+	return true;
+}
+
+/* 立即数连续的那些：ldr-literal(imm19)、b/bl(imm26)、cbz/cbnz(imm19)、tbz/tbnz(imm14) */
+static bool zl_reloc_imm(u32 insn, long delta, unsigned int lo,
+			 unsigned int bits, unsigned int shift, u32 *out)
+{
+	u32 mask = ((1u << bits) - 1) << lo;
+	long imm = zl_sext((u32)((insn & mask) >> lo), bits) << shift;
+	long nimm = imm - delta;
+	long lim = 1L << (bits - 1 + shift);
+
+	if (nimm < -lim || nimm >= lim)
 		return false;
-	if ((insn & 0x7E000000) == 0x34000000)	/* cbz / cbnz */
-		return false;
-	if ((insn & 0x7E000000) == 0x36000000)	/* tbz / tbnz */
-		return false;
-	if ((insn & 0x3B000000) == 0x18000000)	/* ldr literal */
-		return false;
+
+	*out = (insn & ~mask) |
+	       ((((u32)(nimm >> shift)) & ((1u << bits) - 1)) << lo);
+	return true;
+}
+
+/*
+ * 把第 1 条指令搬到 tramp 上执行。能重定位就重定位，不能就报失败。
+ *
+ * 原理只有一句：被搬走的指令算出来的地址必须和原来完全一致。所以把偏移量
+ * 减去"两条指令的地址差"即可 ——
+ *
+ *   绝对型（adr / ldr-literal / b / cbz / tbz）：PC 就是指令本身，减字节差；
+ *   页型  （adrp）：立即数的单位就是页，所以减"页序号差"；也不能拿字节差
+ *          直接右移 12 位 —— tramp 页对齐、target 不是，两者页内偏移不同。
+ *
+ * 不需要管被 adrp 撑起来的 add/ldr：寄存器里的值不变，后续指令原样不动。
+ */
+static bool zl_reloc_first(u32 insn, unsigned long from, unsigned long to,
+			   u32 *out)
+{
+	long delta = (long)to - (long)from;
+	long page_delta = (long)(to >> PAGE_SHIFT) - (long)(from >> PAGE_SHIFT);
+
+	if ((insn & 0x9F000000) == 0x10000000)		/* adr */
+		return zl_reloc_pcpage(insn, delta, out);
+	if ((insn & 0x9F000000) == 0x90000000)		/* adrp */
+		return zl_reloc_pcpage(insn, page_delta, out);
+	if ((insn & 0x3B000000) == 0x18000000)		/* ldr literal / prfm */
+		return zl_reloc_imm(insn, delta, 5, 19, 2, out);
+	if ((insn & 0x7C000000) == 0x14000000)		/* b / bl */
+		return zl_reloc_imm(insn, delta, 0, 26, 2, out);
+	if ((insn & 0x7E000000) == 0x34000000)		/* cbz / cbnz */
+		return zl_reloc_imm(insn, delta, 5, 19, 2, out);
+	if ((insn & 0x7E000000) == 0x36000000)		/* tbz / tbnz */
+		return zl_reloc_imm(insn, delta, 5, 14, 2, out);
+
+	/* 其余编码与位置无关，原样搬 */
+	*out = insn;
 	return true;
 }
 
@@ -265,13 +349,97 @@ static size_t zl_append(char *buf, size_t n, const char *name, bool active)
 	return n + (size_t)w;
 }
 
+/*
+ * crypto_has_comp() 的结果缓存。
+ *
+ * 为什么需要：crypto_has_comp() 内部是 crypto_alg_mod_lookup()，查不到时会
+ * request_module("crypto-<name>") —— 一次 sysfs 读就可能 fork 十几次 modprobe
+ * 并等 usermode helper 返回。Scene 这类工具是轮询读 comp_algorithm 的，代价
+ * 直接落在用户手感上（实测读一次 60ms 量级），而绝大多数名字内核根本不会提供，
+ * 每次都是白跑。
+ *
+ * 正例稳定，可以放心缓存到 TTL 之后重查；负例不能永久缓存 —— 用户在开机后
+ * 才 insmod 算法时，列表必须自己恢复过来。TTL 就取这个"自愈上限"。
+ */
+#define ZL_CACHE_SLOTS	24
+#define ZL_CACHE_TTL	(2 * HZ)
+
+struct zl_cache_ent {
+	char name[24];
+	bool ok;
+	unsigned long expires;		/* 0 = 空槽 */
+};
+
+static struct zl_cache_ent zl_cache[ZL_CACHE_SLOTS];
+static DEFINE_SPINLOCK(zl_cache_lock);
+
+static bool zl_avail(const char *name)
+{
+	unsigned long flags, now = jiffies;
+	struct zl_cache_ent *e, *slot = NULL;
+	bool ok = false, hit = false;
+	int i;
+
+	if (strlen(name) >= sizeof(zl_cache[0].name))
+		return crypto_has_comp(name, 0, 0);
+
+	spin_lock_irqsave(&zl_cache_lock, flags);
+	for (i = 0; i < ZL_CACHE_SLOTS; i++) {
+		e = &zl_cache[i];
+		if (!e->expires)
+			continue;
+		if (!strcmp(e->name, name)) {
+			if (time_before(now, e->expires)) {
+				ok = e->ok;
+				hit = true;
+			} else {
+				slot = e;	/* 过期，原地重填 */
+			}
+			break;
+		}
+	}
+
+	if (!hit && !slot) {
+		/* 空槽优先，全满就拿最早过期的那个 */
+		slot = &zl_cache[0];
+		for (i = 0; i < ZL_CACHE_SLOTS; i++) {
+			e = &zl_cache[i];
+			if (!e->expires) {
+				slot = e;
+				break;
+			}
+			if (time_before(e->expires, slot->expires))
+				slot = e;
+		}
+	}
+	spin_unlock_irqrestore(&zl_cache_lock, flags);
+
+	if (hit)
+		return ok;
+
+	/*
+	 * 查询必须在锁外：miss 会 request_module() 并睡眠，锁里做这件事会让
+	 * 另一个 CPU 上的 sysfs 读卡死在自旋锁上。
+	 */
+	ok = crypto_has_comp(name, 0, 0);
+
+	spin_lock_irqsave(&zl_cache_lock, flags);
+	strscpy(slot->name, name, sizeof(slot->name));
+	slot->ok = ok;
+	/* 用写回时的 jiffies：查询本身可能睡眠，拿查询前的时刻会让 TTL 白扣 */
+	slot->expires = jiffies + ZL_CACHE_TTL;
+	spin_unlock_irqrestore(&zl_cache_lock, flags);
+
+	return ok;
+}
+
 static size_t zl_build_builtin(const char *active, char *buf)
 {
 	size_t n = 0;
 	int i;
 
 	for (i = 0; i < (int)ARRAY_SIZE(zl_builtin); i++) {
-		if (!crypto_has_comp(zl_builtin[i], 0, 0))
+		if (!zl_avail(zl_builtin[i]))
 			continue;
 		n = zl_append(buf, n, zl_builtin[i],
 			      active && !strcmp(active, zl_builtin[i]));
@@ -325,7 +493,7 @@ static size_t zl_filter(char *buf, size_t n, const char *active)
 		memcpy(name, buf + s, len);
 		name[len] = 0;
 
-		if (!crypto_has_comp(name, 0, 0))
+		if (!zl_avail(name))
 			continue;
 
 		/*
@@ -373,7 +541,7 @@ static __nocfi ssize_t zl_show(const char *comp, char *buf)
 	for (i = 0; i < (int)ARRAY_SIZE(zl_candidates); i++) {
 		const char *name = zl_candidates[i];
 
-		if (!crypto_has_comp(name, 0, 0))
+		if (!zl_avail(name))
 			continue;
 		if (zl_has_token(buf, n, name))
 			continue;
@@ -390,7 +558,7 @@ static __nocfi ssize_t zl_show(const char *comp, char *buf)
 
 static int zl_install(void)
 {
-	u32 first, patch;
+	u32 first, raw, patch;
 	u32 *w;
 	long off;
 	int ret;
@@ -415,13 +583,18 @@ static int zl_install(void)
 		return -ENOMEM;
 	}
 
-	ret = copy_from_kernel_nofault(&first, (void *)zl_target, sizeof(first));
+	ret = copy_from_kernel_nofault(&raw, (void *)zl_target, sizeof(raw));
 	if (ret) {
 		pr_warn(ZL_NAME ": cannot read the prologue\n");
 		goto err;
 	}
-	if (!zl_insn_relocatable(first)) {
-		pr_warn(ZL_NAME ": first instruction needs relocation; refusing\n");
+	/*
+	 * 第 1 条指令要在 trampoline 上执行，PC 相对编码必须先重定位。搬不了
+	 * 就把编码打出来 —— 厂商一改 zcomp 就能从 dmesg 直接看出是哪条指令。
+	 */
+	if (!zl_reloc_first(raw, zl_target, (unsigned long)zl_tramp, &first)) {
+		pr_warn(ZL_NAME ": first instruction %08x cannot be relocated; "
+			"refusing to hook\n", raw);
 		ret = -EOPNOTSUPP;
 		goto err;
 	}
@@ -469,7 +642,7 @@ static int zl_install(void)
 		goto err;
 	}
 
-	zl_saved = first;
+	zl_saved = raw;		/* 原指令，不是重定位后的那份 */
 	zl_hooked = true;
 	pr_info(ZL_NAME ": hooked zcomp_available_show at %px -> %px\n",
 		(void *)zl_target, zl_tramp);

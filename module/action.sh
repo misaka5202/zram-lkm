@@ -19,6 +19,7 @@ else
     M_A_NONE="none loaded"
     M_A_CRYPTO="=== compression algorithms registered in crypto ==="
     M_A_COMP="=== zram0 comp_algorithm ==="
+    M_A_HOOK="=== zram_list hook status (dmesg) ==="
     M_A_NO_ZRAM0="  (no zram0)"
     M_A_HINTS="=== Notes ==="
     M_A_HINT_SWITCH="  switching the algorithm rebuilds the zram contents (on Android zram0"
@@ -42,12 +43,21 @@ fi
 echo
 
 echo "$M_A_CRYPTO"
-awk '/^name/ {n=$3} /^type/ {if ($3=="compression") print "  " n}' /proc/crypto 2>/dev/null | sort -u
+awk '/^name/ {n=$3} /^type/ {if ($3=="compression" || $3=="scomp") print "  " n}' /proc/crypto 2>/dev/null | sort -u
 echo
 
 echo "$M_A_COMP"
 cat /sys/block/zram0/comp_algorithm 2>/dev/null || echo "$M_A_NO_ZRAM0"
 echo
+
+# zram_list 的结论只在 dmesg 里（符号没解析到 / 没找到近址页 / 首条指令搬不了）。
+# 这一行直接回答"为什么列表没变"；读不到 dmesg 就整段跳过。
+_dm=$(dmesg 2>/dev/null | grep -i 'zram_list' | tail -n 3)
+if [ -n "$_dm" ]; then
+    echo "$M_A_HOOK"
+    echo "$_dm" | sed 's/^/  /'
+    echo
+fi
 
 echo "$M_A_HINTS"
 echo "$M_A_HINT_SWITCH"
