@@ -20,9 +20,6 @@
 | [Algorithms](docs/ZRAM-ALGORITHMS.md) | the seven names zram can use, and why most are missing |
 | [Changelog](docs/CHANGELOG.md) | what each release fixed |
 | [Report an issue](https://github.com/misaka5202/zram-lkm/issues/new/choose) | what to include so a build problem is distinguishable from an environment mismatch |
-| [droidspaces-lkm](https://github.com/misaka5202/droidspaces-lkm) | container-support LKM: namespaces, vkms, cgroup limits |
-| [anland](https://github.com/misaka5202/anland) | the Wayland host that shows the container desktop on Android |
-| [6.x rootfs builder](https://github.com/misaka5202/Droidspaces-anland6-rootfs) | images with hardware acceleration for that desktop |
 
 > [!IMPORTANT]
 > **No stable release yet.** Every tag here is a GitHub **pre-release (preview)**.
@@ -109,15 +106,19 @@ Three of the modules are in that position on Qualcomm `SM7675 / 6.1.138`:
 | `lz4hc` | the two above, plus `LZ4_compress_HC` and `LZ4_decompress_safe` |
 | `zstdn` | the two above, plus ten `zstd_*()` entry points |
 
-They resolve those addresses at init instead. `extra/compat/zram_symres.h`
-tries [**KallRecon**](https://github.com/Dere3046/KallRecon) first
-(`extra/kallrecon/`, vendored byte-for-byte from upstream `lib/`): it parses the
-kernel's kallsyms table directly, so resolution needs no kprobe, is unaffected
-by `kptr_restrict`, and can even find targets on the kprobe blacklist. When KallRecon's layout
-discovery fails it falls back to the older route, a kprobe on
-`kallsyms_lookup_name()`. Calls go through function pointers, and every function
-that does so is marked `__nocfi` — `CONFIG_CFI_CLANG` validates indirect call
-targets and would otherwise refuse the call.
+They resolve those addresses at init instead. `extra/compat/zram_symres.h` is
+the single entry point for that, and it is kprobe-only: one kprobe resolves
+`kallsyms_lookup_name()`, and every other symbol is looked up through it. If that
+first probe fails, or the lookup comes back 0 for a particular name, the module
+falls back to probing that exact name with its own kprobe — which is what reaches
+targets living in `zram.ko`'s symbol table rather than in vmlinux, since vendor
+zram is usually a loadable module. There is no kallsyms-table walking left.
+Calls go through function pointers, and every function that does so is marked
+`__nocfi` — `CONFIG_CFI_CLANG` validates indirect call targets and would
+otherwise refuse the call.
+
+`register_kprobe` is the one hard link-time dependency left; it is
+`EXPORT_SYMBOL_GPL` and every `CONFIG_KPROBES=y` kernel exports it.
 
 **What it costs.** The lookups happen once, at `insmod`. Measured load time does
 not move with the number of symbols: `lz4k` (0 symbols), `lz4hc` (4) and
@@ -209,6 +210,45 @@ already declares those ten functions and `typeof` cannot drift from a
 declaration; the generated header covers only the symbols whose headers are not
 included.
 
+### 3.3 `zram_list` and the instruction it relocates
+
+`zram_list` has a different problem: nothing is missing, but
+`/sys/block/zramN/comp_algorithm` only lists what `zcomp_available_show()` finds
+in zram's `backends[]`, so an algorithm that is registered but absent from that
+array never appears. The module inline-hooks `zcomp_available_show()` and appends
+the names itself.
+
+That means patching the function's first instruction, and running the displaced
+one from a trampoline. **A PC-relative first instruction is relocated, not
+refused:**
+
+| displaced form | reach |
+|---|---|
+| `ADR` | ±1 MB |
+| `ADRP` | ±4 GB |
+| `LDR` literal, `PRFM` | ±1 MB |
+| `B`, `BL` | ±128 MB |
+| `CBZ`, `CBNZ` | ±1 MB |
+| `TBZ`, `TBNZ` | ±32 KB |
+
+Anything else — or an immediate that no longer fits after relocation — still
+makes the module refuse to hook and say so in dmesg, instead of guessing.
+
+**Why that was necessary.** `android16-6.12`'s `zcomp_available_show()` opens
+with an `ADRP`, because `backends[]` changed from an array of `const char *` to
+an array of `const struct zcomp_ops *`. The earlier "refuse anything
+PC-relative" rule made the hook impossible on every 6.12 kernel. The relocation
+arithmetic is cross-checked against LLVM's aarch64 assembler over 38 cases: every
+form above, positive and negative immediates, out-of-range refusals, and a
+position-independent passthrough.
+
+**Why reading `comp_algorithm` is cheap.** `crypto_has_comp()` ends in
+`request_module()`, so before caching every read of that file forked modprobe a
+dozen times and waited for the usermode helper — and tools such as Scene poll it.
+`zram_list` caches the answers in 24 slots with a 2-second TTL, and serves
+nothing past its expiry; that TTL is what lets an algorithm `insmod`ed after boot
+still appear, within two seconds.
+
 ## 4. What loading costs
 
 Even though a module's codec runs at the same speed as the kernel's own, a
@@ -224,6 +264,12 @@ That is boot latency rather than runtime cost — but `post-fs-data` blocks boot
 so it counts. **The loader now checks first and loads only what the kernel
 lacks**: if an algorithm already appears in `zram0/comp_algorithm`, its module
 is skipped with a `[SKIP]` line naming the reason.
+
+`zram_list` is judged separately: it is loaded when any of the names it can
+inject (`lz4k lz4kd lz4k_oplus lz4hc 842 zstdp zstdn zstdn_o`) is provided by
+the kernel but missing from `comp_algorithm`. A vendor kernel with a
+built-in-but-unlisted `lz4k` used to get nothing, because the module was only
+loaded when one of our own `.ko` files loaded.
 
 The same work exposed where the script was spending its time. During early boot
 this device charges about 40 ms per external command:
@@ -267,6 +313,37 @@ insmod lz4k_oplus-<kmi>.ko
 cat /sys/block/zram0/comp_algorithm
 # lzo lzo-rle [lz4] lz4hc zstd deflate lz4k lz4kd lz4k_oplus
 ```
+
+### 5.1 If the list still does not change
+
+Everything that can go wrong in `zram_list` — symbol not found, no executable
+page to reach, first instruction not relocatable, patch failed — is reported on
+dmesg, which is not where anyone looks after a reboot. `post-fs-data.sh`
+therefore copies those lines into
+`/data/adb/modules/zram_lkm/zram_lkm.log`:
+
+```
+--- zram_list (dmesg) ---
+  zram_list: hooked zcomp_available_show at ...
+```
+
+The log ends with a timestamped `=== done YYYY-MM-DD HH:MM:SS ===` line, and that
+line is the difference between "boot hung" and "boot was slow": a `done` line
+means the script finished, a missing one after a reboot means it died in the
+middle.
+
+The Action button prints the same lines under
+`=== zram_list hook status (dmesg) ===`. Its `/proc/crypto` listing also includes
+`scomp` entries: kernels 6.6+ register compression algorithms as
+`CRYPTO_ALG_TYPE_SCOMPRESS`, so a `compression`-only filter made them look
+unregistered.
+
+When reporting a boot problem, attach four things so it can be told apart from an
+environment mismatch: `uname -r`, `zram_lkm.log`, `dmesg | grep -i zram`, and
+`ls -l /sys/fs/pstore`. A real panic leaves a console dump there
+(`console-ramoops-0`; older devices `/proc/last_kmsg`). An empty pstore plus a
+complete `done` line means the module did not crash, and the report is about
+behaviour rather than a bootloop.
 
 ## 6. Switching algorithms
 
@@ -471,7 +548,6 @@ standalone Makefiles).
 |-----------|--------|---------|
 | `lz4k` / `lz4kd` | Huawei Technologies | GPL-2.0 |
 | `lz4k_oplus` | OPPO branch | GPL-2.0 |
-| `extra/kallrecon/` | [Dere3046/KallRecon](https://github.com/Dere3046/KallRecon) | GPL-2.0 |
 | `842` | [kernel lib/842](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/842) — Dan Streetman, IBM Corp | GPL-2.0 |
 | `zstdn` / `zstdn_o` | [OnePlus 15 (sm8850) kernel](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850), `vendor/oplus/kernel/mm/zstd_o/` | GPL-2.0 |
 

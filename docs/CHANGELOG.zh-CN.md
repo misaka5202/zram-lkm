@@ -13,6 +13,63 @@
 `10001`–`10003` 这种小数字；如果新版本继续用小数字，KernelSU 更新器会认为
 版本更低而不推送。日期编码天然单调递增，不会再因版本重置而倒退。
 
+## v0.1.7
+
+`versionCode` 20261207。
+
+### 变更
+
+**vendored 的 KallRecon 引擎已移除。** `extra/kallrecon/` 已删除，四个 Makefile
+不再链接它。v0.1.6 里的这次集成其实从未真正生效：引擎的就绪检查永远过不了——
+它依赖的旧式表扫描器默认就被编译掉了——于是 `kallrecon_klp` 恒为 NULL，每次解析
+本来就已经退回 kprobe。它只给每个模块多加了约 40 KB，以及两个额外的模块重定位
+（`sprint_symbol`、`copy_from_kernel_nofault`）。
+
+`extra/compat/zram_symres.h` 的符号解析现在只走 kprobe：先由一个 kprobe 拿到
+`kallsyms_lookup_name`，其余符号全部经它解析；这个名字拿不到，或它对某个符号
+返回 0，模块就用自己的 kprobe 直接探测那个符号——按符号回退很关键，厂商 zram
+常常是可加载模块，目标符号在那份符号表里。不再遍历 kallsyms 表，
+`register_kprobe`（`EXPORT_SYMBOL_GPL`）是唯一的硬链接期依赖。
+
+**`zram_list` 改为搬移被顶掉的首条指令，而不是拒绝。** 以前遇到 PC 相对的首条
+指令就直接放弃挂钩，现在会重定位：`ADR` ±1MB、`ADRP` ±4GB、`LDR`-literal /
+`PRFM` ±1MB、`B` / `BL` ±128MB、`CBZ` / `CBNZ` ±1MB、`TBZ` / `TBNZ` ±32KB。其余
+编码，或重定位后立即数装不下，仍然拒绝挂钩而不是猜。android16-6.12 的
+`zcomp_available_show()` 开头就是 `ADRP`，因为 `backends[]` 从 `const char *`
+数组变成了 `const struct zcomp_ops *` 数组——按旧规则，所有 6.12 内核都钩不上。
+
+**`crypto_has_comp()` 结果在 `zram_list` 里缓存。** 这个调用末尾是
+`request_module()`，所以以前每读一次 `comp_algorithm` 都要 fork 十几次 modprobe
+并等 usermode helper，而 Scene 这类工具是轮询读的。结果进 24 个槽位、TTL 2 秒；
+正是这个 TTL 让开机后才加载的算法还能出现。
+
+### 修复
+
+**`zram_list` 加载条件过窄。** 以前只有算法模块真的加载成功才装它，于是「厂商
+内核自带 `lz4k` 却没列进 `comp_algorithm`」的机器什么都没得到。现在内核自己就
+提供候选名字（`lz4k lz4kd lz4k_oplus lz4hc 842 zstdp zstdn zstdn_o`）而
+`comp_algorithm` 没列它时，同样会加载。
+
+**「操作」按钮里压缩算法像是没注册。** `action.sh` 只按 `compression` 过滤
+`/proc/crypto`，而 6.6+ 的压缩算法按 `CRYPTO_ALG_TYPE_SCOMPRESS` 注册、打出来
+是 `scomp`，于是被滤掉了。现在两种类型都列。
+
+### 新增
+
+**开机日志里带上 `zram_list` 的结论。** `post-fs-data.sh` 把 `zram_list` 的
+dmesg 行抄进 `/data/adb/modules/zram_lkm/zram_lkm.log`——符号没解析到、找不到
+可执行页、首条指令搬不了、patch 失败，此前只存在于 dmesg。日志末尾还会写一行带
+时间戳的 `=== done YYYY-MM-DD HH:MM:SS ===`，从而能区分「开机慢」和「开机挂了」：
+有 `done` 是慢，重启后没有 `done` 就是崩在中间。
+
+**`action.sh` 增加挂钩状态段落。** `=== zram_list hook status (dmesg) ===` 不用
+日志文件就能直接打印这几行。
+
+### 验证
+
+重定位的算术对照 LLVM 的 aarch64 汇编器验证了 38 个用例——每种支持的编码、正负
+立即数、越界拒绝，以及一个与位置无关的直通用例。
+
 ## v0.1.6
 
 ### 变更
