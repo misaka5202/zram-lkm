@@ -169,10 +169,34 @@ module_needed() {
     return 1
 }
 
-# 列表要不要美化：只有装了算法模块才需要 —— 那些算法名不在 zram 的
-# backends[] 里，不 hook 就看不见。什么都没装就没必要动 zram0。
+# zram_list 能补印的名字，与 extra/zram_list/zram_list_main.c 的 zl_candidates
+# 保持一致。这里只用来判断"列表是不是缺东西"，可用性仍由模块自己查 crypto。
+LIST_CANDIDATES="lz4k lz4kd lz4k_oplus lz4hc 842 zstdp zstdn zstdn_o"
+
+# 内核里有、comp_algorithm 却没列的候选算法。
+#
+# 只看 LOADED_ANY 不够：厂商内核经常自带 lz4k / zstdn 却不在 backends[] 里，
+# 这种机器上一个模块都不用装，列表却依然是错的（用户刷完看到"什么都没变"）。
+# scomp 也要算 —— 6.6+ 的压缩算法按 scompress 注册，type 打的是 scomp。
+hidden_algo() {
+    _comp_load
+    local n
+    for n in $(awk '/^name/ {a = $3}
+                    /^type/ {if ($3 == "compression" || $3 == "scomp") print a}' \
+                   /proc/crypto 2>/dev/null); do
+        case " $LIST_CANDIDATES " in
+            *" $n "*) ;;
+            *) continue ;;
+        esac
+        comp_listed "$n" || return 0
+    done
+    return 1
+}
+
+# 列表要不要美化：装了算法模块，或者内核自己有候选算法没被列进去。
 need_list() {
-    [ "$LOADED_ANY" = "1" ]
+    [ "$LOADED_ANY" = "1" ] && return 0
+    hidden_algo
 }
 
 _MODULES=$(cat /proc/modules 2>/dev/null)
@@ -246,6 +270,11 @@ lsmod 2>/dev/null | grep -E '^(842|lz4hc|lz4k|lz4kd|lz4k_oplus|zstdn|zstdp|zram_
 echo "--- zram0 comp_algorithm ---" >> "$LOG"
 _comp_load; echo "$_ZR_COMP_RAW" >> "$LOG"
 
+# zram_list 的结论只在 dmesg 里（符号没解析到 / 找不到近址页 / 首条指令搬不了）。
+# 不抓进本日志的话，用户报"装了但列表没变"时我们手上只有一行 [OK]，无从判断。
+echo "--- zram_list (dmesg) ---" >> "$LOG"
+dmesg 2>/dev/null | grep -i 'zram_list' | tail -n 6 | sed 's/^/  /' >> "$LOG"
+
 # ---- 可选：自动切换算法 ----
 ALGO=""
 AUTO_SWITCH="0"
@@ -275,4 +304,6 @@ if [ "$AUTO_SWITCH" = "1" ] && [ -n "$ALGO" ]; then
     fi
 fi
 
-echo "=== done ===" >> "$LOG"
+# 带时间戳的结束行。缺了它，"卡开机"到底是慢还是崩就分不出来：
+# 有 done 是慢，重启后没有 done 就是崩在中间。
+echo "=== done $(date '+%F %T') ===" >> "$LOG"
