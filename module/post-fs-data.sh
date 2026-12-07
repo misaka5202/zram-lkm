@@ -55,9 +55,47 @@ _fmt() {
     esac
 }
 
+# 上一轮的日志先改名留档，再开新档。脚本可能跑到一半就被 panic 重启打断，
+# 直接 `: >` 会把唯一的现场抹掉；先 mv 的话，哪怕用户什么也不做、直接重启进
+# 正常系统，上一轮那份也还在 —— 跟新日志一起交出来就是完整的因果链。
+if [ -s "$LOG" ]; then
+    mv -f "$LOG" "$LOG.old" 2>/dev/null
+fi
 : > "$LOG"
 echo "=== zram_lkm $(date) ===" >> "$LOG"
 echo "kernel: $(uname -r)" >> "$LOG"
+
+# ---- 上一轮如果是 panic 重启 ----
+#
+# 那种情况的栈本日志里不可能有：脚本正卡在 insmod 里被打断，而 dmesg 重启即
+# 清空。内核把 console 落在 pstore（ramoops），开机时仍然在，所以在这里摘出来。
+# 整份另存 last-pstore.log 让用户直接上传，本日志里只摘相关的一二十行 ——
+# 免得一份 512 KB 的 ramoops 混在几 KB 的启动日志里，人眼找不到重点。
+ps_src=""
+if [ -d /sys/fs/pstore ]; then
+    # 个别 ROM 没在 init 里挂 pstore，自己挂一次；已挂载时 mount 会失败，忽略。
+    ls /sys/fs/pstore 2>/dev/null | grep -q . ||
+        mount -t pstore pstore /sys/fs/pstore 2>/dev/null
+    for f in /sys/fs/pstore/console-ramoops* /sys/fs/pstore/dmesg-ramoops*; do
+        [ -s "$f" ] || continue
+        cp -f "$f" "$MODDIR/last-pstore.log" 2>/dev/null
+        ps_src="$f"
+        break
+    done
+fi
+# 没有 pstore 的老内核，panic 前的 console 留在 /proc/last_kmsg。
+if [ -z "$ps_src" ] && [ -s /proc/last_kmsg ]; then
+    cp -f /proc/last_kmsg "$MODDIR/last-pstore.log" 2>/dev/null
+    ps_src="/proc/last_kmsg"
+fi
+if [ -n "$ps_src" ]; then
+    echo "--- previous boot ($ps_src) ---" >> "$LOG"
+    grep -iE 'zram_list|zl_|zcomp|panic|Oops|BUG:|Call trace|Unable to handle'         "$ps_src" 2>/dev/null | tail -n 20 | sed 's/^/  /' >> "$LOG"
+fi
+
+# 每次 insmod 都可能 panic 重启，而上面这些行只躺在 page cache 里 —— panic
+# 不会回冲磁盘。所以进 insmod 之前同步一次，保证崩了以后日志里还留着前因。
+sync
 
 # ---- 按 KMI 选 .ko ----
 #
@@ -252,6 +290,9 @@ if [ -n "$LIST_KO" ]; then
     if mod_loaded zram_list; then
         _fmt "$M_P_SKIP_LOADED" "$LIST_NAME" >> "$LOG"
     elif need_list; then
+        # zram_list 是唯一会改内核代码页的一步（aarch64_insn_patch_text_nosync），
+        # 也是唯一真有可能把机器带走的一步。先把前面的记录落盘再动手。
+        sync
         if out=$(insmod "$LIST_KO" 2>&1); then
             echo "[OK]   $LIST_NAME" >> "$LOG"
         else
@@ -274,6 +315,10 @@ _comp_load; echo "$_ZR_COMP_RAW" >> "$LOG"
 # 不抓进本日志的话，用户报"装了但列表没变"时我们手上只有一行 [OK]，无从判断。
 echo "--- zram_list (dmesg) ---" >> "$LOG"
 dmesg 2>/dev/null | grep -i 'zram_list' | tail -n 6 | sed 's/^/  /' >> "$LOG"
+
+# 后面只剩自动切换算法（写 zram0 的 sysfs）。先把 hook 的结论落盘，免得
+# 卡在切换那一步时，明明已经拿到的 zram_list 结论跟着一起丢。
+sync
 
 # ---- 可选：自动切换算法 ----
 ALGO=""

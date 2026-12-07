@@ -65,6 +65,15 @@ dmesg 行抄进 `/data/adb/modules/zram_lkm/zram_lkm.log`——符号没解析�
 **`action.sh` 增加挂钩状态段落。** `=== zram_list hook status (dmesg) ===` 不用
 日志文件就能直接打印这几行。
 
+**开机日志现在能活过它自己记录的那次崩溃。** 以前脚本第一件事就是截断
+`zram_lkm.log`，崩溃那一轮的现场会被下一次重启抹掉；而 panic 正好发生在
+`insmod` 里，脚本根本来不及把 dmesg 抄出去，所以那份日志里本来也没有栈可看。
+三处改动：上一轮的日志改名成 `zram_lkm.log.old` 而不是直接截断；开机时把内核
+落在 pstore 里的 console（`console-ramoops-0`，老内核 `/proc/last_kmsg`）整份
+存成 `last-pstore.log`，并把其中 zram 相关的行摘进日志的
+`--- previous boot (...) ---` 一节；每次 `insmod` 之前 `sync` 一次，让崩溃前写下
+的行真正落到磁盘（panic 不会回冲 page cache）。
+
 ### 验证
 
 重定位的算术对照 LLVM 的 aarch64 汇编器验证了 38 个用例——每种支持的编码、正负

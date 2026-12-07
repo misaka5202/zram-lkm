@@ -298,14 +298,28 @@ cat /sys/block/zram0/comp_algorithm
 「开机卡住了」和「开机慢了点」的区别：有 `done` 说明脚本跑完了，重启后没有
 `done` 说明它死在中间。
 
+模块目录下因此有三个文件，报障时都给出来就够了：
+
+| 文件 | 是什么 |
+|---|---|
+| `zram_lkm.log` | 本次开机。`done` 行在不在决定「慢」还是「崩」 |
+| `zram_lkm.log.old` | 上一轮。脚本开机时先改名再开新档，所以崩溃那一轮不会因为随手重启就被覆盖 |
+| `last-pstore.log` | 上一轮 panic 的 console 全文（`console-ramoops-0`，老内核回落 `/proc/last_kmsg`） |
+
+第三份是**唯一带栈的东西**，也是以前缺的那块：panic 时脚本正卡在 `insmod`
+里，根本没机会把 dmesg 抄进日志，而 dmesg 重启即清空。现在开机时脚本会自己
+去 pstore 摘一段，日志里出现 `--- previous boot (...) ---` 就说明上一轮崩过，
+同一份全文也已经落在 `last-pstore.log` 里，直接上传即可。
+
+脚本在每次 `insmod` 之前还会 `sync` 一次 —— panic 不会回冲磁盘，不落盘的话
+连崩溃前的 `[OK]` 都留不下来。
+
 「操作」按钮在 `=== zram_list hook status (dmesg) ===` 一节里打同样的行。它的
 `/proc/crypto` 列表现在也算 `scomp`：6.6+ 的内核把压缩算法注册成
 `CRYPTO_ALG_TYPE_SCOMPRESS`，只按 `compression` 过滤会让它们看起来没注册。
 
-报开机问题时请带上四样东西，否则「模块坏了」和「环境不对」分不开：`uname -r`、
-`zram_lkm.log`、`dmesg | grep -i zram`、`ls -l /sys/fs/pstore`。真 panic 会在那里
-留下 console dump（`console-ramoops-0`，老设备是 `/proc/last_kmsg`）；pstore 是空的
-而 `done` 行完整，说明没崩，问题是行为而不是开机循环。
+所以报障只要 `uname -r` + 上面三个文件；`done` 行完整且没有
+`--- previous boot ---` 一节，说明没崩，问题是行为而不是开机循环。
 
 ## 6. 切换算法
 

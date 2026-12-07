@@ -332,18 +332,33 @@ line is the difference between "boot hung" and "boot was slow": a `done` line
 means the script finished, a missing one after a reboot means it died in the
 middle.
 
+The module directory therefore carries three files, and they are all a report
+needs:
+
+| File | What it is |
+|---|---|
+| `zram_lkm.log` | This boot. The `done` line decides slow versus crash |
+| `zram_lkm.log.old` | The previous boot. The script renames instead of truncating, so a crashed boot survives an ordinary reboot |
+| `last-pstore.log` | Full console dump of the previous panic (`console-ramoops-0`, older kernels `/proc/last_kmsg`) |
+
+The third one is the only place a stack trace can come from, and it used to be
+missing entirely: a panic interrupts the script inside `insmod`, before it can
+copy dmesg anywhere, and dmesg does not survive a reboot. The script now harvests
+pstore at boot, so `--- previous boot (...) ---` in the log means the last boot
+crashed and the full dump is already sitting in `last-pstore.log`.
+
+Each `insmod` is also preceded by a `sync`: a panic never flushes the page cache,
+so without it even the `[OK]` lines from before the crash would be lost.
+
 The Action button prints the same lines under
 `=== zram_list hook status (dmesg) ===`. Its `/proc/crypto` listing also includes
 `scomp` entries: kernels 6.6+ register compression algorithms as
 `CRYPTO_ALG_TYPE_SCOMPRESS`, so a `compression`-only filter made them look
 unregistered.
 
-When reporting a boot problem, attach four things so it can be told apart from an
-environment mismatch: `uname -r`, `zram_lkm.log`, `dmesg | grep -i zram`, and
-`ls -l /sys/fs/pstore`. A real panic leaves a console dump there
-(`console-ramoops-0`; older devices `/proc/last_kmsg`). An empty pstore plus a
-complete `done` line means the module did not crash, and the report is about
-behaviour rather than a bootloop.
+When reporting a boot problem, attach `uname -r` plus those three files. A
+complete `done` line and no `--- previous boot ---` section means the module did
+not crash, and the report is about behaviour rather than a bootloop.
 
 ## 6. Switching algorithms
 
