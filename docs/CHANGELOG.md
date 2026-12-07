@@ -81,6 +81,17 @@ a missing `done` after a reboot means it crashed midway.
 **A hook-status section in `action.sh`.** `=== zram_list hook status (dmesg) ===`
 prints those same lines without a log file.
 
+**The boot log now outlives the crash it documents.** Previously the boot script
+truncated `zram_lkm.log` on its first line, so the evidence of a crashed boot was
+wiped by the very next reboot — and a panic interrupts the script inside
+`insmod`, before it can copy dmesg anywhere, so there was no stack to find in the
+first place. Three changes: the previous log is renamed to `zram_lkm.log.old`
+instead of truncated, the kernel's pstore dump (`console-ramoops-0`, older
+kernels `/proc/last_kmsg`) is copied to `last-pstore.log` at boot and its zram
+lines are quoted into the log under `--- previous boot (...) ---`, and each
+`insmod` is preceded by `sync` so the lines written before the crash reach the
+disk at all (a panic does not flush the page cache).
+
 ### Verified
 
 The relocation arithmetic was checked against LLVM's aarch64 assembler over 38

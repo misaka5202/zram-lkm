@@ -39,6 +39,11 @@ kprobe，引擎只给每个模块多加了约 40 KB 和两个模块重定位。�
   `=== done YYYY-MM-DD HH:MM:SS ===`：有 `done` 是开机慢，重启后没有就是崩在
   中间。
 - `action.sh` 新增 `=== zram_list hook status (dmesg) ===` 段落。
+- 开机日志能活过它记录的那次崩溃：上一轮日志改名成 `zram_lkm.log.old` 而不是被
+  截断；开机时把 pstore 里的 console（`console-ramoops-0`，老内核
+  `/proc/last_kmsg`）存成 `last-pstore.log` 并摘进日志的
+  `--- previous boot (...) ---` 一节；每次 `insmod` 前 `sync`，让崩溃前的行真正
+  落盘（panic 不回冲 page cache）。报障只要 `uname -r` + 这三个文件。
 
 ### 验证
 
