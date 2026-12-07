@@ -53,7 +53,10 @@ jobs:
       # 默认只编一个 KMI：镜像拉取是每次构建的固定成本（实测约 54s），
       # 7 个 KMI 就是 7 份，而关键路径只取决于最慢那一个 —— 全量不会让
       # 结果更早出来，只多烧 runner 分钟。需要全量勾 full_matrix。
-      kmis: ${{ inputs.full_matrix && '' || (inputs.kmis || 'android14-6.1') }}
+      # 注意：GitHub 表达式里 '' 是**假值**，所以 `inputs.full_matrix && '' || x` 永远
+      # 落到 x —— 之前那个写法让 full_matrix 勾了也只编一个 KMI。这里必须显式列出
+      # 全量，不能靠"空串 = 全部"（空串是 build.yml 的语义，不是表达式的真值）。
+      kmis: ${{ inputs.full_matrix && 'android12-5.10,android13-5.10,android13-5.15,android14-5.15,android14-6.1,android15-6.6,android16-6.12' || (inputs.kmis || 'android14-6.1') }}
       package: false   # CI 不打包，产物只留 ko-* artifact
 
   summarize:
