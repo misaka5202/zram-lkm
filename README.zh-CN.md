@@ -20,9 +20,6 @@
 | [算法说明](docs/ZRAM-ALGORITHMS.zh-CN.md) | zram 能用的七个名字，以及为什么大多缺失 |
 | [变更日志](docs/CHANGELOG.zh-CN.md) | 每个版本修了什么 |
 | [新建 issue](https://github.com/misaka5202/zram-lkm/issues/new/choose) | 需要附哪些信息，才能区分构建问题与环境不匹配 |
-| [droidspaces-lkm](https://github.com/misaka5202/droidspaces-lkm) | 容器支持 LKM：namespace、vkms、cgroup 限制 |
-| [anland](https://github.com/misaka5202/anland) | 把容器桌面显示到 Android 上的 Wayland 宿主 |
-| [6.x rootfs 构建器](https://github.com/misaka5202/Droidspaces-anland6-rootfs) | 为该桌面准备的硬件加速镜像 |
 
 > [!IMPORTANT]
 > **还没有正式版本。** 这里发布的每个 tag 都是 GitHub **pre-release（预览版）**。
@@ -100,13 +97,16 @@ modprobe 找到 lz4k.ko 的 MODULE_ALIAS_CRYPTO("lz4k")
 | `lz4hc` | 上面两个，加 `LZ4_compress_HC`、`LZ4_decompress_safe` |
 | `zstdn` | 上面两个，加十个 `zstd_*()` 入口 |
 
-做法改成 init 时解析地址。`extra/compat/zram_symres.h` 优先走
-[**KallRecon**](https://github.com/Dere3046/KallRecon)（`extra/kallrecon/`，
-从上游 `lib/` 逐字节 vendoring）：直接解析内核的 kallsyms 表，不依赖 kprobe、
-不受 `kptr_restrict` 影响，连 kprobe 黑名单里的目标也能查到。KallRecon 布局
-探测失败时退回旧路径 —— 用 kprobe 取 `kallsyms_lookup_name()` 再逐个查。
-调用走函数指针，凡是这样调用的函数都标了 `__nocfi` —— `CONFIG_CFI_CLANG`
-会校验间接调用目标，不标就被拒。
+做法改成 init 时解析地址。`extra/compat/zram_symres.h` 是这件事的唯一入口，
+而且只走 kprobe：先用一个 kprobe 取到 `kallsyms_lookup_name()`，其余符号全部
+经它查。这一步失败、或者某个名字查回来是 0，就退回用本模块自己的 kprobe 直接
+探这个名字 —— 厂商 zram 通常是可加载模块，有些目标只存在于 `zram.ko` 的符号表
+里，而不在 vmlinux。现在已经没有扫 kallsyms 表的路径了。调用走函数指针，凡是
+这样调用的函数都标了 `__nocfi` —— `CONFIG_CFI_CLANG` 会校验间接调用目标，
+不标就被拒。
+
+剩下的唯一硬链接依赖是 `register_kprobe`（`EXPORT_SYMBOL_GPL`），所有
+`CONFIG_KPROBES=y` 的内核都导出它。
 
 **代价是什么。** 查找只在 `insmod` 时做一次。实测加载耗时跟符号数量无关：
 `lz4k`（0 个）、`lz4hc`（4 个）、`zstdn`（12 个）都落在 50–90 ms 这一档，
@@ -185,6 +185,40 @@ python3 scripts/gen_symproto.py --btf vmlinux.btf \
 `zstdn` 保持 `typeof(&f)`：那十个函数 `<linux/zstd.h>` 已经声明了，`typeof`
 不可能和声明漂移；生成的头只覆盖没有包含对应头文件的那些符号。
 
+### 3.3 `zram_list` 与被它搬走的那条指令
+
+`zram_list` 面对的是另一种问题：内核什么都不缺，但
+`/sys/block/zramN/comp_algorithm` 只列出 `zcomp_available_show()` 在 zram 的
+`backends[]` 里找得到的东西，所以「注册了、但不在这个数组里」的算法永远不会
+出现。本模块 inline hook `zcomp_available_show()`，自己把这几个名字补上。
+
+这意味着要改写函数的第一条指令，并让被搬走的那条从 trampoline 里执行。
+**PC-relative 的第一条指令会重定位，而不是拒挂：**
+
+| 被搬走的指令 | 可达范围 |
+|---|---|
+| `ADR` | ±1 MB |
+| `ADRP` | ±4 GB |
+| `LDR` 字面量、`PRFM` | ±1 MB |
+| `B`、`BL` | ±128 MB |
+| `CBZ`、`CBNZ` | ±1 MB |
+| `TBZ`、`TBNZ` | ±32 KB |
+
+其余情况 —— 或者重定位后立即数已经放不下 —— 仍然是拒挂并在 dmesg 里说明，
+不去猜。
+
+**为什么必须这样。** `android16-6.12` 的 `zcomp_available_show()` 第一句就是
+`ADRP`：`backends[]` 从 `const char *` 的数组变成了 `const struct zcomp_ops *`
+的数组。原来那条「PC-relative 一律拒挂」的规则，让所有 6.12 内核上都挂不上。
+重定位的算术用 LLVM 的 aarch64 汇编器对过 38 组用例：上表每一种形式、正负
+立即数、越界拒绝，以及一次与位置无关的直通。
+
+**为什么读 `comp_algorithm` 又变快了。** `crypto_has_comp()` 最后会走
+`request_module()`，所以缓存之前每读一次这个文件都要 fork 十几次 modprobe、
+等 usermode helper 返回 —— 而 Scene 这类工具会反复轮询它。`zram_list` 把结果
+缓存进 24 个槽位、TTL 2 秒，过期就不再返回；正是这个 TTL 让开机之后才
+`insmod` 的算法仍能在两秒内出现。
+
 ## 4. 装模块的代价
 
 模块里的编解码器跑起来和内核自带的同样快，但「装」本身不是免费的。两项成本
@@ -199,6 +233,11 @@ python3 scripts/gen_symproto.py --btf vmlinux.btf \
 这是开机延迟，不是运行期开销 —— 但 `post-fs-data` 会阻塞开机，所以它算数。
 **现在加载前先判断，只装内核缺的那些**：算法已经出现在
 `zram0/comp_algorithm` 里的，对应模块直接跳过，日志里写一条带原因的 `[SKIP]`。
+
+`zram_list` 单独判断：它能补印的名字（`lz4k lz4kd lz4k_oplus lz4hc 842 zstdp
+zstdn zstdn_o`）里只要有一个是内核提供了、却没出现在 `comp_algorithm` 里，就
+加载它。以前只有在我们自己的某个 `.ko` 加载成功时才装 —— 内核自带但没列出来的
+`lz4k` 就什么都拿不到。
 
 同一轮排查也把脚本自己的耗时暴露了。这台机器在开机早期，每次外部命令大约
 40 ms：
@@ -242,6 +281,31 @@ cat /sys/block/zram0/comp_algorithm
 # lzo lzo-rle [lz4] lz4hc zstd deflate lz4k lz4kd lz4k_oplus
 #                                      ^^^^ 出现了
 ```
+
+### 5.1 列表还是没变怎么办
+
+`zram_list` 可能失败的地方 —— 符号没解析到、找不到可写可执行的近址页、首条
+指令搬不了、patch 失败 —— 都只写在 dmesg 里，而没人会重启之后再去看 dmesg。
+所以 `post-fs-data.sh` 把这些行抄进
+`/data/adb/modules/zram_lkm/zram_lkm.log`：
+
+```
+--- zram_list (dmesg) ---
+  zram_list: hooked zcomp_available_show at ...
+```
+
+日志最后会有一行带时间戳的 `=== done YYYY-MM-DD HH:MM:SS ===`，这一行就是
+「开机卡住了」和「开机慢了点」的区别：有 `done` 说明脚本跑完了，重启后没有
+`done` 说明它死在中间。
+
+「操作」按钮在 `=== zram_list hook status (dmesg) ===` 一节里打同样的行。它的
+`/proc/crypto` 列表现在也算 `scomp`：6.6+ 的内核把压缩算法注册成
+`CRYPTO_ALG_TYPE_SCOMPRESS`，只按 `compression` 过滤会让它们看起来没注册。
+
+报开机问题时请带上四样东西，否则「模块坏了」和「环境不对」分不开：`uname -r`、
+`zram_lkm.log`、`dmesg | grep -i zram`、`ls -l /sys/fs/pstore`。真 panic 会在那里
+留下 console dump（`console-ramoops-0`，老设备是 `/proc/last_kmsg`）；pstore 是空的
+而 `done` 行完整，说明没崩，问题是行为而不是开机循环。
 
 ## 6. 切换算法
 
@@ -442,7 +506,6 @@ module/
 |------|------|--------|
 | `lz4k` / `lz4kd` | 华为（Huawei Technologies） | GPL-2.0 |
 | `lz4k_oplus` | OPPO 分支 | GPL-2.0 |
-| `extra/kallrecon/` | [Dere3046/KallRecon](https://github.com/Dere3046/KallRecon) | GPL-2.0 |
 | `842` | [内核 lib/842](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/842) — Dan Streetman, IBM Corp | GPL-2.0 |
 | `zstdn` / `zstdn_o` | [一加 15（sm8850）内核](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850)，`vendor/oplus/kernel/mm/zstd_o/` | GPL-2.0 |
 

@@ -1,6 +1,5 @@
 #!/bin/sh
-# 生成 Release 正文 —— Keep-a-Changelog 风格，与 droidspaces-lkm v0.1.27 的
-# release 页一致：
+# 生成 Release 正文 —— Keep-a-Changelog 风格：
 #
 #     # Changelog
 #

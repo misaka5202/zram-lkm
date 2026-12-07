@@ -17,6 +17,76 @@ KernelSU updater decide the new build is *older* and never push it. Date
 encoding is monotonic by construction, so a version reset cannot move it
 backwards.
 
+## v0.1.7
+
+`versionCode` 20261207.
+
+### Changed
+
+**The vendored KallRecon engine is gone.** `extra/kallrecon/` is deleted and the
+four Makefiles no longer link it. The v0.1.6 integration never actually took
+effect: the engine's readiness check could never pass, because the legacy table
+scanner it depended on was compiled out by default — so `kallrecon_klp` stayed
+NULL and every resolution already went through kprobe. It cost roughly 40 KB per
+module plus two extra module relocations (`sprint_symbol`,
+`copy_from_kernel_nofault`) and bought nothing.
+
+Symbol resolution in `extra/compat/zram_symres.h` is now kprobe-only: one kprobe
+resolves `kallsyms_lookup_name`, and every other symbol is resolved through it.
+If that name cannot be resolved, or it returns 0 for a specific symbol, the
+module probes that exact symbol with its own kprobe — the per-symbol fallback
+matters because vendor zram is often a loadable module, so the target lives in
+that module's symbol table. There is no kallsyms table walking, and
+`register_kprobe` (`EXPORT_SYMBOL_GPL`) is the single hard link-time dependency.
+
+**`zram_list` relocates the displaced instruction instead of refusing it.** The
+hook used to refuse any PC-relative first instruction. It now relocates it:
+`ADR` ±1MB, `ADRP` ±4GB, `LDR`-literal / `PRFM` ±1MB, `B` / `BL` ±128MB,
+`CBZ` / `CBNZ` ±1MB, `TBZ` / `TBNZ` ±32KB. Anything else, or an immediate that no
+longer fits after relocation, still makes the module refuse to hook instead of
+guessing. android16-6.12's `zcomp_available_show()` opens with an `ADRP` because
+`backends[]` changed from an array of `const char *` to an array of
+`const struct zcomp_ops *`, so the old rule made the hook impossible on every
+6.12 kernel.
+
+**`crypto_has_comp()` results are cached in `zram_list`.** The call ends in
+`request_module()`, so each read of `comp_algorithm` used to fork modprobe about
+a dozen times and wait for the usermode helper — and tools such as Scene poll
+that file. Results go into 24 slots with a 2-second TTL; the TTL is what lets an
+algorithm loaded after boot still appear.
+
+### Fixed
+
+**`zram_list` loaded too rarely.** It only loaded when one of the algorithm
+modules actually loaded, so a vendor kernel with a built-in but unlisted `lz4k`
+got nothing. It now also loads when the kernel itself provides one of the
+candidate names (`lz4k lz4kd lz4k_oplus lz4hc 842 zstdp zstdn zstdn_o`) and
+`comp_algorithm` does not list it.
+
+**Compression algorithms looked unregistered in the action output.** `action.sh`
+filtered `/proc/crypto` on `compression` only; 6.6+ registers them as
+`CRYPTO_ALG_TYPE_SCOMPRESS`, which prints `scomp`, so they were filtered out.
+Both types are listed now.
+
+### Added
+
+**`zram_list`'s verdict in the boot log.** `post-fs-data.sh` copies the
+`zram_list` lines out of dmesg into
+`/data/adb/modules/zram_lkm/zram_lkm.log` — symbol not found, no executable
+page, first instruction not relocatable and patch failed were previously only in
+dmesg. The log now also ends with a timestamped `=== done YYYY-MM-DD HH:MM:SS ===`
+line, so "boot was slow" can be told from "boot died": a `done` line means slow,
+a missing `done` after a reboot means it crashed midway.
+
+**A hook-status section in `action.sh`.** `=== zram_list hook status (dmesg) ===`
+prints those same lines without a log file.
+
+### Verified
+
+The relocation arithmetic was checked against LLVM's aarch64 assembler over 38
+cases — every supported form, positive and negative immediates, out-of-range
+refusals, and a position-independent passthrough.
+
 ## v0.1.6
 
 ### Changed

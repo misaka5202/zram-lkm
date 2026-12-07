@@ -119,8 +119,9 @@ grep -E '^name|^driver' /proc/crypto | paste - - | grep -B1 -A0 -i comp
 echo lz4hc > /sys/block/zram0/comp_algorithm && echo worked
 ```
 
-`/proc/crypto` lists every registered transform with its type; the ones with
-`type : compression` are zram candidates.
+`/proc/crypto` lists every registered transform with its type; the zram
+candidates are the ones with `type : compression`, or `type : scomp` on 6.6+
+(compression algorithms register as `CRYPTO_ALG_TYPE_SCOMPRESS` there).
 
 ## Which to use
 
@@ -143,9 +144,8 @@ backends[]` array compiled into zram.ko -- fixed at build time. A module can
 register whatever it likes; the list will not change, and users read that list
 as the answer to "what can I pick".
 
-`zram_list.ko` fixes the view rather than the data, which is the same move as
-the namespace work in droidspaces-lkm: redirect the one function that produces
-the published view.
+`zram_list.ko` fixes the view rather than the data: redirect the one function
+that produces the published view.
 
 - `zcomp_available_show()` is a global symbol in zram.ko, called only from the
   `comp_algorithm` sysfs show handler, so one hook covers every zram device.
@@ -155,15 +155,48 @@ the published view.
   general vmalloc area is tens of GB from kernel text (measured ~95GB here) and
   `b` reaches 128MB.
 - The replacement calls the original through the trampoline for the built-in
-  list, then appends any of the ten names that `crypto_has_comp()` reports --
-  the same question zram itself asks, so nothing is hardcoded about which
-  modules happen to be loaded.
+  list, then appends any of its candidate names (`zl_candidates[]`: `lz4k`,
+  `lz4kd`, `lz4k_oplus`, `lz4hc`, `842`, `zstdp`, `zstdn`, `zstdn_o`) that
+  `crypto_has_comp()` reports -- the same question zram itself asks, so nothing
+  is hardcoded about which modules happen to be loaded.
 
-Two deliberate refusals: if no page is available within reach, or the first
-instruction is PC-relative and would need relocation, the module does not hook
-and says why. A wrong trampoline writes garbage into live kernel text.
+### Relocating the displaced instruction
 
-**Ships in the module zip and loads at boot.** Tools that read
+The displaced instruction is relocated, not simply copied: the trampoline sits
+at a different address, so a PC-relative instruction computes the wrong target
+there. Supported forms and reach: `ADR` ±1MB, `ADRP` ±4GB (page-scaled),
+`LDR`-literal / `PRFM` ±1MB, `B` / `BL` ±128MB, `CBZ` / `CBNZ` ±1MB, `TBZ` /
+`TBNZ` ±32KB. Anything else -- or an immediate that no longer fits after
+relocation -- makes the module refuse to hook rather than guess. A wrong
+trampoline writes garbage into live kernel text.
+
+`ADRP` is not a corner case. android16-6.12's `zcomp_available_show()` opens
+with one, because `backends[]` changed from an array of `const char *` to an
+array of `const struct zcomp_ops *`; while relocation was refused, that made the
+hook impossible on every 6.12 kernel.
+
+### Caching `crypto_has_comp()`
+
+`crypto_has_comp()` ends in `request_module()`, so a miss forks modprobe and
+waits for the usermode helper -- about a dozen times per read of
+`comp_algorithm`, a file tools such as Scene poll. Results are cached in 24
+slots with a 2-second TTL: repeated reads stop forking, and the TTL is short
+enough that an algorithm loaded after boot still appears on the next read.
+
+### Diagnostics
+
+Every refusal and failure prints one line to dmesg (symbol not found, no
+executable page within reach, first instruction not relocatable, patch failed).
+`post-fs-data.sh` copies the `zram_list` lines into
+`/data/adb/modules/zram_lkm/zram_lkm.log`, and `action.sh` prints them under a
+`zram_list hook status` heading, so "installed it, the list did not change" is
+answerable without a kernel log.
+
+**Ships in the module zip and loads at boot.** It loads when one of the
+algorithm modules loaded, and also when the kernel itself already provides one
+of the candidate names (`lz4k lz4kd lz4k_oplus lz4hc 842 zstdp zstdn zstdn_o`)
+but `comp_algorithm` does not list it -- a vendor kernel with a built-in but
+unlisted `lz4k` needs only the view fixed, no module loaded. Tools that read
 `/sys/block/zram0/comp_algorithm` for their algorithm picker -- Scene, for
 instance, which has no hardcoded compressor names and parses that file directly
 -- therefore see the module-provided algorithms too.
