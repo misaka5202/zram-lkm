@@ -551,6 +551,8 @@ jobs:
     name: Cross (${{ matrix.kmi }} <- ${{ inputs.cross_from }})
     needs: [prepare, boot]
     if: always() && inputs.cross_from != '' && needs.boot.result != 'cancelled'
+    # 信息性：vermagic 只能原地改短，改不了的目标不该让整个矩阵变红
+    continue-on-error: true
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/ylarod/ddk-min:${{ inputs.cross_from }}-${{ inputs.ddk_release }}
