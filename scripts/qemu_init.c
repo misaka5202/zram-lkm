@@ -280,6 +280,38 @@ static int has_token(const char *hay, const char *needle)
 	return 0;
 }
 
+static int fmt_num(char *b, long v)
+{
+	char tmp[24];
+	int i = 0, n = 0;
+
+	if (v < 0) {
+		b[n++] = '-';
+		v = -v;
+	}
+	do {
+		tmp[i++] = (char)('0' + v % 10);
+		v /= 10;
+	} while (v);
+	while (i)
+		b[n++] = tmp[--i];
+	return n;
+}
+
+/* 一行一次 write：内核日志不会插进数字中间 */
+static void puts3(const char *a, long v, const char *b)
+{
+	char buf[96];
+	int n = 0;
+
+	while (*a && n < (int)sizeof(buf) - 1)
+		buf[n++] = *a++;
+	n += fmt_num(buf + n, v);
+	while (*b && n < (int)sizeof(buf) - 1)
+		buf[n++] = *b++;
+	sc5(SYS_WRITE, 1, (long)buf, n, 0, 0);
+}
+
 static long open_path(const char *path, int flags)
 {
 	return sc5(SYS_OPENAT, AT_FDCWD, (long)path, flags, 0, 0);
@@ -606,7 +638,7 @@ static void race_test(void)
 	{
 		long u = delete_module("zram_list", 0);
 
-		puts_("RACE unload="); putn(u); puts_(" expected=-16\n");
+		puts3("RACE unload=", u, " expected=-16\n");
 	}
 	sc5(SYS_KILL, pid, 9, 0, 0, 0);
 	sc5(SYS_WAIT4, pid, 0, 0, 0, 0);
