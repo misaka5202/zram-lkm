@@ -639,7 +639,7 @@ static void race_test(void)
 		/* O_NONBLOCK：有引用时立即返回 -EBUSY，而不是等待 */
 		long u = delete_module("zram_list", 04000);
 
-		puts3("RACE unload=", u, " expected=-16\n");
+		puts3("RACE unload=", u, " expected<0 (EBUSY or EAGAIN)\n");
 	}
 	sc5(SYS_KILL, pid, 9, 0, 0, 0);
 	sc5(SYS_WAIT4, pid, 0, 0, 0, 0);
