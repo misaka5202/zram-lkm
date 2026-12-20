@@ -452,6 +452,59 @@ jobs:
           done
           exit $fail
 
+      - name: Check concurrency, cycles and fault injection
+        if: steps.download.outcome == 'success'
+        run: |
+          set -uo pipefail
+          fail=0
+          grep -aE '^(STRESS|CYCLE|RACE|FAULT)' qemu-console.log | tr -d '\r' | head -40 || true
+
+          for a in lz4k lz4kd lz4k_oplus lz4hc 842 zstdn zstdn_o; do
+            lines=$(grep -a "STRESS $a " qemu-console.log | tr -d '\r' || true)
+            if [ -z "$lines" ]; then
+              echo "::error::$a: 没有 STRESS 行 / no STRESS line"
+              fail=1
+              continue
+            fi
+            # 至少一个接口能完整跑完；不注册的接口整体 alloc 失败是预期
+            if ! echo "$lines" | grep -q "fail=0"; then
+              echo "::error::$a: 没有任何接口跑完压力测试 / no interface completed"
+              fail=1
+            fi
+            if echo "$lines" | grep -qE "ok=[1-9][0-9]* fail=[1-9]"; then
+              echo "::error::$a: 压力测试有部分失败 / partial stress failures"
+              fail=1
+            fi
+          done
+
+          for n in 1 2 3; do
+            if ! grep -aq "CYCLE $n .*load_failed=0 unload_failed=0" qemu-console.log; then
+              echo "::error::第 $n 轮加载/卸载失败 / cycle $n failed"
+              fail=1
+            fi
+          done
+          if grep -aq "CYCLE-LOAD .* rc=-" qemu-console.log; then
+            echo "::error::后续轮次有模块加载失败 / a later cycle failed to load a module"
+            fail=1
+          fi
+
+          if ! grep -aq "RACE unload=0 reload=0" qemu-console.log; then
+            echo "::error::竞态测试没有干净地卸载/重载 / race test did not unload/reload"
+            fail=1
+          fi
+          if grep -aq "RACE .*unload=-" qemu-console.log; then
+            echo "::error::竞态测试卸载失败 / race unload failed"
+            fail=1
+          fi
+
+          if grep -aq "FAULT unavailable" qemu-console.log; then
+            echo "::notice::DDK 没有 FAILSLAB，故障注入不可用 / fault injection unavailable"
+          elif ! grep -aq "FAULT clean_reload rc=0" qemu-console.log; then
+            echo "::error::故障注入后 lz4hc 无法重新加载 / lz4hc not reloadable after faults"
+            fail=1
+          fi
+          exit $fail
+
       - name: Check unload and reload
         if: steps.download.outcome == 'success'
         run: |

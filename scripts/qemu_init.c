@@ -14,8 +14,8 @@ typedef unsigned long u64;
 typedef long s64;
 
 #define SYS_MKNODAT 33
+#define SYS_MKDIRAT 34
 #define SYS_MOUNT 40
-#define SYS_DELETE_MODULE 106
 #define SYS_OPENAT 56
 #define SYS_CLOSE 57
 #define SYS_GETDENTS64 61
@@ -24,7 +24,11 @@ typedef long s64;
 #define SYS_WRITE 64
 #define SYS_NANOSLEEP 101
 #define SYS_INIT_MODULE 105
+#define SYS_DELETE_MODULE 106
+#define SYS_KILL 129
 #define SYS_REBOOT 142
+#define SYS_CLONE 220
+#define SYS_WAIT4 260
 
 #define AT_FDCWD (-100)
 #define O_RDONLY 0
@@ -488,11 +492,19 @@ static long delete_module(const char *name, unsigned int flags)
 	return sc5(SYS_DELETE_MODULE, (long)name, flags, 0, 0, 0);
 }
 
-static void reload_tests(int count)
+static int str_eq(const char *a, const char *b)
+{
+	while (*a && *a == *b) {
+		a++;
+		b++;
+	}
+	return *a == *b;
+}
+
+static int unload_all(int count)
 {
 	char name[NAME_MAX];
-	char list[1024];
-	int i, unloaded = 0, reloaded = 0, failed = 0;
+	int i, failed = 0;
 
 	for (i = count - 1; i >= 0; i--) {
 		long rc;
@@ -505,9 +517,14 @@ static void reload_tests(int count)
 		putn(rc); puts_("\n");
 		if (rc)
 			failed++;
-		else
-			unloaded++;
 	}
+	return failed;
+}
+
+static void reload_all(int count)
+{
+	char list[1024];
+	int i, reloaded = 0, failed = 0;
 
 	for (i = 0; i < count - 1; i++) {
 		long rc = load_one(loaded_names[i]);
@@ -519,8 +536,7 @@ static void reload_tests(int count)
 		else
 			reloaded++;
 	}
-	puts_("RELOAD-SUMMARY unloaded="); putn(unloaded);
-	puts_(" reloaded="); putn(reloaded);
+	puts_("RELOAD-SUMMARY reloaded="); putn(reloaded);
 	puts_(" failed="); putn(failed); puts_("\n");
 
 	if (read_file("/sys/block/zram0/comp_algorithm", list,
@@ -529,11 +545,103 @@ static void reload_tests(int count)
 	}
 }
 
+/*
+ * 一边读 comp_algorithm 一边卸载/重载 zram_list：正在执行的 zl_show 和
+ * hook 摘除之间的竞态。子进程是 fork 出来的独立地址空间（clone 不带
+ * CLONE_VM），靠 SIGKILL 结束。
+ */
+static void race_test(void)
+{
+	char name[NAME_MAX];
+	int i, idx = -1;
+	long pid;
+
+	for (i = 0; i < MAX_MODULES && loaded_names[i][0]; i++) {
+		module_name(loaded_names[i], name);
+		if (str_eq(name, "zram_list")) {
+			idx = i;
+			break;
+		}
+	}
+	if (idx < 0 ||
+	    read_file("/sys/class/block/zram0/dev", name, sizeof(name)) <= 0) {
+		puts_("RACE skip\n");
+		return;
+	}
+
+	pid = sc5(SYS_CLONE, 17, 0, 0, 0, 0);	/* SIGCHLD */
+	if (pid == 0) {
+		char buf[1024];
+
+		for (;;)
+			read_file("/sys/block/zram0/comp_algorithm", buf,
+				  sizeof(buf));
+	}
+	if (pid < 0) {
+		puts_("RACE clone=fail\n");
+		return;
+	}
+
+	for (i = 0; i < 3; i++) {
+		long u = delete_module("zram_list", 0);
+		long r = load_one(loaded_names[idx]);
+
+		puts_("RACE unload="); putn(u);
+		puts_(" reload="); putn(r); puts_("\n");
+	}
+	sc5(SYS_KILL, pid, 9, 0, 0, 0);
+	sc5(SYS_WAIT4, pid, 0, 0, 0, 0);
+}
+
+/*
+ * 故障注入：如果 DDK 内核带了 failslab，就让 lz4hc 的 init 分配失败一次。
+ * 期望是加载失败但内核干净，然后不带故障能重新加载。
+ */
+static void fault_test(void)
+{
+	char name[NAME_MAX];
+	int i, idx = -1;
+	long rc;
+
+	for (i = 0; i < MAX_MODULES && loaded_names[i][0]; i++) {
+		module_name(loaded_names[i], name);
+		if (str_eq(name, "lz4hc")) {
+			idx = i;
+			break;
+		}
+	}
+	sc5(SYS_MKDIRAT, AT_FDCWD, (long)"/sys/kernel/debug", 0755, 0, 0);
+	sc5(SYS_MOUNT, (long)"debugfs", (long)"/sys/kernel/debug",
+	    (long)"debugfs", 0, 0);
+
+	if (idx < 0 ||
+	    read_file("/sys/kernel/debug/failslab/probability", name,
+		      sizeof(name)) < 0) {
+		puts_("FAULT unavailable (DDK has no FAILSLAB/debugfs)\n");
+		return;
+	}
+
+	module_name(loaded_names[idx], name);
+	delete_module(name, 0);
+
+	write_file("/sys/kernel/debug/failslab/times", "20");
+	write_file("/sys/kernel/debug/failslab/interval", "1");
+	write_file("/sys/kernel/debug/failslab/probability", "100");
+	rc = load_one(loaded_names[idx]);
+	puts_("FAULT load_with_faults rc="); putn(rc); puts_("\n");
+	write_file("/sys/kernel/debug/failslab/probability", "0");
+	if (!rc)
+		delete_module(name, 0);
+
+	rc = load_one(loaded_names[idx]);
+	puts_("FAULT clean_reload rc="); putn(rc); puts_("\n");
+}
+
 void _start(void)
 {
 	char names[MAX_MODULES][NAME_MAX];
 	static const long ts[2] = { 1, 0 };
-	int count, i;
+	int count, i, cycle;
 
 	sc5(SYS_MOUNT, (long)"proc", (long)"/proc", (long)"proc", 0, 0);
 	sc5(SYS_MOUNT, (long)"sysfs", (long)"/sys", (long)"sysfs", 0, 0);
@@ -545,27 +653,59 @@ void _start(void)
 		puts_("QEMU_INIT no modules found\n");
 	} else {
 		sort_names(names, count);
-		for (i = 0; i < count; i++) {
-			long rc;
-
+		for (i = 0; i < count; i++)
 			copy_str(loaded_names[i], names[i]);
-			rc = load_one(names[i]);
 
-			/*
-			 * 以换行开头：模块 init 的内核日志可能正好落在上一行末尾，
-			 * 否则 RESULT 行会被它整段插进来。
-			 * Start on a fresh line: a module's kernel log can land at the
-			 * end of the previous line and split the RESULT line otherwise.
-			 */
-			puts_("\nRESULT ");
-			puts_(names[i]);
-			puts_(" rc=");
-			putn(rc);
-			puts_(rc == 0 ? " ok\n" : " fail\n");
+		/*
+		 * 三轮完整加载→测试→卸载：第二轮起 probe 会重跑压缩往返、
+		 * fuzz 和并发压力，重复注册/泄漏/状态残留都在这里暴露。
+		 */
+		for (cycle = 1; cycle <= 3; cycle++) {
+			int loaded = 0, failed = 0, unload_failed;
+
+			for (i = 0; i < count; i++) {
+				long rc = load_one(loaded_names[i]);
+
+				if (cycle == 1) {
+					/*
+					 * 以换行开头：模块 init 的内核日志可能正好
+					 * 落在上一行末尾，否则 RESULT 行会被插断。
+					 * Start on a fresh line so kernel log output
+					 * cannot split the RESULT line.
+					 */
+					puts_("\nRESULT ");
+					puts_(loaded_names[i]);
+					puts_(" rc=");
+					putn(rc);
+					puts_(rc == 0 ? " ok\n" : " fail\n");
+				} else {
+					puts_("CYCLE-LOAD ");
+					puts_(loaded_names[i]);
+					puts_(" rc=");
+					putn(rc);
+					puts_("\n");
+				}
+				if (rc)
+					failed++;
+				else
+					loaded++;
+			}
+
+			if (cycle == 1) {
+				zram_tests();
+				race_test();
+				fault_test();
+			}
+
+			unload_failed = unload_all(count);
+			puts_("CYCLE "); putn(cycle);
+			puts_(" loaded="); putn(loaded);
+			puts_(" load_failed="); putn(failed);
+			puts_(" unload_failed="); putn(unload_failed);
+			puts_("\n");
 		}
+		reload_all(count);
 	}
-	zram_tests();
-	reload_tests(count);
 	puts_("QEMU_SMOKE_DONE\n");
 
 	sc5(SYS_REBOOT, 0xfee1dead, 672274793, 0x4321fedc, 0, 0);

@@ -27,6 +27,7 @@
 
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/kthread.h>
 #include <linux/string.h>
 #include <linux/slab.h>
 #include <linux/crypto.h>
@@ -38,7 +39,7 @@
 #define CMP_CAP	(SRC_LEN * 2)
 #define DEC_CAP	SRC_LEN
 #define GUARD	64
-#define FUZZ_CASES 64
+#define FUZZ_CASES 512
 
 static const char *const targets[] = {
 	"lz4k", "lz4kd", "lz4k_oplus", "lz4hc", "842", "zstdn", "zstdn_o",
@@ -64,7 +65,7 @@ static unsigned int mutate(const u8 *base, unsigned int blen, int id)
 	unsigned int len, i, n;
 
 	memcpy(fbuf, base, blen);
-	switch (id % 4) {
+	switch (id % 6) {
 	case 0:	/* 截断 */
 		len = rnd() % (blen + 1);
 		break;
@@ -79,10 +80,20 @@ static unsigned int mutate(const u8 *base, unsigned int blen, int id)
 		for (i = 0; i < len; i++)
 			fbuf[i] = (u8)rnd();
 		break;
-	default:	/* 合法流 + 垃圾尾巴 */
+	case 3:	/* 合法流 + 垃圾尾巴 */
 		len = blen + rnd() % GUARD;
 		for (i = blen; i < len; i++)
 			fbuf[i] = (u8)rnd();
+		break;
+	case 4:	/* 极短输入 */
+		len = 1 + rnd() % 64;
+		for (i = 0; i < len; i++)
+			fbuf[i] = (u8)rnd();
+		break;
+	default:	/* 重复前缀，制造自引用/重复 token */
+		len = blen;
+		for (i = 16; i < len; i++)
+			fbuf[i] = fbuf[i % 16];
 		break;
 	}
 	return len;
@@ -109,17 +120,22 @@ static void fuzz_report(const char *name, const char *api, int cases,
 		damaged ? " (wrote past the 4K buffer)" : "");
 }
 
-static void fill_src(void)
+static void fill_pattern(u8 *p, unsigned int len)
 {
 	static const char text[] = "zram compressor round-trip probe: ";
 	unsigned int i;
 
-	for (i = 0; i < SRC_LEN; i++) {
+	for (i = 0; i < len; i++) {
 		if ((i % 128) < 96)
-			src[i] = (u8)text[i % (sizeof(text) - 1)];
+			p[i] = (u8)text[i % (sizeof(text) - 1)];
 		else
-			src[i] = (u8)(i * 131 + 17);
+			p[i] = (u8)(i * 131 + 17);
 	}
+}
+
+static void fill_src(void)
+{
+	fill_pattern(src, SRC_LEN);
 }
 
 static void report(const char *name, const char *api, int alloc,
@@ -254,6 +270,130 @@ static void test_acomp(const char *name)
 
 	acomp_request_free(req);
 	crypto_free_acomp(tfm);
+}
+
+/* ------------------------------------------------------------ 并发压力 ---
+ * 单线程往返只能说明算法正确，说明不了同一个 tfm 在多核上被同时使用、
+ * 或者模块状态在多线程下是否稳定。每个线程有自己的 tfm 和缓冲区。
+ */
+
+#define STRESS_THREADS 4
+#define STRESS_ITERS 200
+
+struct stress_arg {
+	const char *name;
+	int api;	/* 0 = comp, 1 = acomp */
+	int iters;
+	int ok;
+	int fail;
+};
+
+static int stress_fn(void *data)
+{
+	struct stress_arg *a = data;
+	u8 *s, *c, *d;
+	int i;
+
+	s = kmalloc(SRC_LEN, GFP_KERNEL);
+	c = kmalloc(CMP_CAP, GFP_KERNEL);
+	d = kmalloc(DEC_CAP, GFP_KERNEL);
+	if (!s || !c || !d) {
+		a->fail = a->iters;
+		goto out;
+	}
+	fill_pattern(s, SRC_LEN);
+
+	if (a->api == 0) {
+		struct crypto_comp *tfm = crypto_alloc_comp(a->name, 0, 0);
+
+		if (IS_ERR(tfm)) {
+			a->fail = a->iters;
+			goto out;
+		}
+		for (i = 0; i < a->iters; i++) {
+			unsigned int cl = CMP_CAP, dl = DEC_CAP;
+
+			if (!crypto_comp_compress(tfm, s, SRC_LEN, c, &cl) &&
+			    !crypto_comp_decompress(tfm, c, cl, d, &dl) &&
+			    dl == SRC_LEN && !memcmp(s, d, SRC_LEN))
+				a->ok++;
+			else
+				a->fail++;
+		}
+		crypto_free_comp(tfm);
+	} else {
+		struct crypto_acomp *tfm = crypto_alloc_acomp(a->name, 0, 0);
+		struct acomp_req *req;
+		struct scatterlist sgs, sgc, sgd;
+
+		if (IS_ERR(tfm)) {
+			a->fail = a->iters;
+			goto out;
+		}
+		req = acomp_request_alloc(tfm);
+		if (!req) {
+			crypto_free_acomp(tfm);
+			a->fail = a->iters;
+			goto out;
+		}
+		sg_init_one(&sgs, s, SRC_LEN);
+		sg_init_one(&sgc, c, CMP_CAP);
+		sg_init_one(&sgd, d, DEC_CAP);
+		for (i = 0; i < a->iters; i++) {
+			acomp_request_set_params(req, &sgs, &sgc, SRC_LEN,
+						 CMP_CAP);
+			if (crypto_acomp_compress(req)) {
+				a->fail++;
+				continue;
+			}
+			acomp_request_set_params(req, &sgc, &sgd, req->dlen,
+						 DEC_CAP);
+			if (!crypto_acomp_decompress(req) &&
+			    req->dlen == SRC_LEN && !memcmp(s, d, SRC_LEN))
+				a->ok++;
+			else
+				a->fail++;
+		}
+		acomp_request_free(req);
+		crypto_free_acomp(tfm);
+	}
+out:
+	kfree(s);
+	kfree(c);
+	kfree(d);
+	return 0;
+}
+
+static void stress_run(const char *name)
+{
+	int api;
+
+	for (api = 0; api < 2; api++) {
+		struct task_struct *ts[STRESS_THREADS];
+		struct stress_arg args[STRESS_THREADS];
+		int i, started = 0, ok = 0, fail = 0;
+
+		for (i = 0; i < STRESS_THREADS; i++) {
+			args[i].name = name;
+			args[i].api = api;
+			args[i].iters = STRESS_ITERS;
+			args[i].ok = 0;
+			args[i].fail = 0;
+			ts[i] = kthread_run(stress_fn, &args[i], "zram-stress");
+			if (!IS_ERR(ts[i]))
+				started++;
+		}
+		for (i = 0; i < STRESS_THREADS; i++)
+			if (!IS_ERR(ts[i]))
+				kthread_stop(ts[i]);
+		for (i = 0; i < STRESS_THREADS; i++) {
+			ok += args[i].ok;
+			fail += args[i].fail;
+		}
+		pr_info("STRESS %s api=%s threads=%d iters=%d ok=%d fail=%d\n",
+			name, api ? "acomp" : "comp", started, STRESS_ITERS,
+			ok, fail);
+	}
 }
 
 static int __init probe_init(void)
