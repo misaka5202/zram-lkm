@@ -125,19 +125,33 @@ jobs:
         run: |
           set -euxo pipefail
           KDIR="/opt/ddk/kdir/$KMI"
+          SRC="/opt/ddk/src/$KMI"
           rm -rf /tmp/zram /tmp/zsmalloc /tmp/zram-built
           mkdir -p /tmp/zram /tmp/zsmalloc
           echo "=== zram related config ==="
           grep -E '^CONFIG_(ZRAM|ZSMALLOC|CRYPTO_COMPRESS|CRYPTO_SCOMP)' \
                "$KDIR/.config" || true
 
-          cp "$KDIR"/drivers/block/zram/*.c "$KDIR"/drivers/block/zram/*.h /tmp/zram/
-          printf 'obj-m += zram.o\nzram-y := zcomp.o zram_drv.o\n' > /tmp/zram/Makefile
-          make -C "$KDIR" M=/tmp/zram modules -j"$(nproc)" 2>&1 | tail -n 80
+          # DDK 镜像可能已经带了按本 KMI 编好的模块，优先直接用。
+          echo "=== prebuilt zram/zsmalloc ==="
+          find /opt/ddk -name 'zram.ko' -o -name 'zsmalloc.ko' 2>/dev/null | head -20 || true
+          ZRAM_PRE=$(find /opt/ddk -name 'zram.ko' 2>/dev/null | head -1)
+          ZS_PRE=$(find /opt/ddk -name 'zsmalloc.ko' 2>/dev/null | head -1)
+
+          if [ -n "$ZRAM_PRE" ]; then
+            cp "$ZRAM_PRE" /tmp/zram/zram.ko
+          else
+            # 源码在 /opt/ddk/src，kdir 只是构建树。连同原 Makefile 一起拷，
+            # CONFIG_ZRAM=m 会让它按正确对象列表构建。
+            cp -r "$SRC/drivers/block/zram/." /tmp/zram/
+            make -C "$KDIR" M=/tmp/zram modules -j"$(nproc)" 2>&1 | tail -n 80
+          fi
           ls -la /tmp/zram/zram.ko
 
-          if ! grep -q '^CONFIG_ZSMALLOC=y' "$KDIR/.config"; then
-            cp "$KDIR/mm/zsmalloc.c" /tmp/zsmalloc/
+          if [ -n "$ZS_PRE" ]; then
+            cp "$ZS_PRE" /tmp/zsmalloc/zsmalloc.ko
+          elif ! grep -q '^CONFIG_ZSMALLOC=y' "$KDIR/.config"; then
+            cp "$SRC/mm/zsmalloc.c" /tmp/zsmalloc/
             printf 'obj-m += zsmalloc.o\n' > /tmp/zsmalloc/Makefile
             make -C "$KDIR" M=/tmp/zsmalloc modules -j"$(nproc)" 2>&1 | tail -n 80
           fi
