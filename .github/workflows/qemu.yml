@@ -141,9 +141,13 @@ jobs:
           if [ -n "$ZRAM_PRE" ]; then
             cp "$ZRAM_PRE" /tmp/zram/zram.ko
           else
-            # 源码在 /opt/ddk/src，kdir 只是构建树。连同原 Makefile 一起拷，
-            # CONFIG_ZRAM=m 会让它按正确对象列表构建。
+            # 源码在 /opt/ddk/src，kdir 只是构建树。
             cp -r "$SRC/drivers/block/zram/." /tmp/zram/
+            if ! grep -qE '^CONFIG_ZRAM=[my]' "$KDIR/.config"; then
+              # 这个 KMI 的 DDK 根本没开 zram，原 Makefile 会构建空目标。
+              # 5.10/5.15 的 zram 只有这两个对象。
+              printf 'obj-m += zram.o\nzram-y := zcomp.o zram_drv.o\n' > /tmp/zram/Makefile
+            fi
             make -C "$KDIR" M=/tmp/zram modules -j"$(nproc)" 2>&1 | tail -n 80
           fi
           ls -la /tmp/zram/zram.ko

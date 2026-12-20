@@ -137,6 +137,13 @@ static void *zl_alloc_near(unsigned long near, size_t size)
 	 */
 	if (!zl_vmalloc_range) {
 		zl_vmalloc_range = (zl_vmalloc_range_fn)zr_lookup("__vmalloc_node_range");
+		/*
+		 * 6.10+ 在 CONFIG_MEM_ALLOC_PROFILING 下把分配函数改名成
+		 * *_noprof，6.12 上原名的符号就不在 kallsyms 里了。
+		 * Since 6.10 the allocator wrappers may be renamed *_noprof.
+		 */
+		if (!zl_vmalloc_range)
+			zl_vmalloc_range = (zl_vmalloc_range_fn)zr_lookup("__vmalloc_node_range_noprof");
 		if (!zl_vmalloc_range) {
 			pr_warn(ZL_NAME ": __vmalloc_node_range unresolved\n");
 			return NULL;
@@ -556,7 +563,7 @@ static __nocfi ssize_t zl_show(const char *comp, char *buf)
 	return (ssize_t)n;
 }
 
-static int zl_install(void)
+static __nocfi int zl_install(void)
 {
 	u32 first, raw, patch;
 	u32 *w;
@@ -654,7 +661,7 @@ err:
 	return ret;
 }
 
-static void zl_remove(void)
+static __nocfi void zl_remove(void)
 {
 	if (!zl_hooked)
 		return;

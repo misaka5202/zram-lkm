@@ -54,8 +54,18 @@
 #include <linux/kprobes.h>
 #include <linux/string.h>
 
+/*
+ * 5.10 的 GKI 树开了 CFI 却没有定义 __nocfi；空的 fallback 会让
+ * "间接调用已经免检" 变成一句谎话，运行期直接 CFI failure panic。
+ * 5.10 GKI enables CFI but does not define __nocfi; an empty fallback would
+ * still instrument the indirect calls and panic at runtime.
+ */
 #ifndef __nocfi
+#ifdef CONFIG_CFI_CLANG
+#define __nocfi __attribute__((__no_sanitize__("cfi")))
+#else
 #define __nocfi
+#endif
 #endif
 
 typedef unsigned long (*zr_kln_fn)(const char *name);

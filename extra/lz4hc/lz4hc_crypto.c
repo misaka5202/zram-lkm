@@ -86,7 +86,7 @@ static void lz4hc_free_ctx(struct crypto_scomp *tfm, void *ctx)
  * 来源内核的写法：*dlen 进来是目标缓冲区容量，出去是实际输出长度。
  * LZ4_compress_HC() 返回 0 表示目标装不下。
  */
-static int __lz4hc_compress_crypto(const u8 *src, unsigned int slen,
+static int __nocfi __lz4hc_compress_crypto(const u8 *src, unsigned int slen,
 				   u8 *dst, unsigned int *dlen, void *ctx)
 {
 	int out_len;
@@ -107,7 +107,7 @@ static int __lz4hc_compress_crypto(const u8 *src, unsigned int slen,
 	return 0;
 }
 
-static int __lz4hc_decompress_crypto(const u8 *src, unsigned int slen,
+static int __nocfi __lz4hc_decompress_crypto(const u8 *src, unsigned int slen,
 				     u8 *dst, unsigned int *dlen, void *ctx)
 {
 	int out_len = LZ4_decompress_safe(src, dst, slen, *dlen);

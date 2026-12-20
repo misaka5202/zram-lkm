@@ -179,7 +179,7 @@ static void zstdn_ctx_free(struct zstdn_ctx *ctx)
 	kfree(ctx);
 }
 
-static struct zstdn_ctx *zstdn_ctx_alloc(void)
+static __nocfi struct zstdn_ctx *zstdn_ctx_alloc(void)
 {
 	struct zstdn_ctx *ctx;
 	zstd_parameters params;
