@@ -421,6 +421,7 @@ static int __init probe_init(void)
 	for (i = 0; i < ARRAY_SIZE(targets); i++) {
 		test_comp(targets[i]);
 		test_acomp(targets[i]);
+		stress_run(targets[i]);
 	}
 	return 0;
 }
