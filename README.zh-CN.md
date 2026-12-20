@@ -15,7 +15,7 @@
 
 | 文档 | 内容 |
 |------|------|
-| [Releases](../../releases/latest) | 预览版下载：合并包 + 按 KMI 分包 + 源码快照 |
+| [Releases](../../releases/latest) | 预览版下载：全 KMI 合并包 + 源码快照 |
 | [支持的 KMI](#9-支持的-kmi) | 精确的逐 KMI 构建矩阵 |
 | [算法说明](docs/ZRAM-ALGORITHMS.zh-CN.md) | zram 能用的七个名字，以及为什么大多缺失 |
 | [变更日志](docs/CHANGELOG.zh-CN.md) | 每个版本修了什么 |
@@ -263,9 +263,8 @@ zstdn zstdn_o`）里只要有一个是内核提供了、却没出现在 `comp_al
 
 ## 5. 安装
 
-下载 `zram-lkm-<版本>-arm64.zip`（全 KMI）或
-`zram-lkm-<版本>-<kmi>-arm64.zip`（单 KMI），例如 `zram-lkm-v0.1.4-arm64.zip`，
-在 KernelSU / Magisk 管理器里刷入，重启。
+下载 `zram-lkm-<版本>-arm64.zip`，例如 `zram-lkm-v0.1.4-arm64.zip`（一个包覆盖
+全部 KMI），在 KernelSU / Magisk 管理器里刷入，重启。
 
 模块在 `post-fs-data` 阶段**只加载模块**，不改动你的 zram 配置 —— 理由见下。
 
@@ -434,15 +433,14 @@ grep -E 'orig_data_size|compr_data_size' /sys/block/zram0/mm_stat
 
 ## 9. 支持的 KMI
 
-| KMI | 内核 |
-|-----|------|
-| `android12-5.10` | 5.10 |
-| `android13-5.10` | 5.10 |
-| `android13-5.15` | 5.15 |
-| `android14-5.15` | 5.15 |
-| `android14-6.1` | 6.1 |
-| `android15-6.6` | 6.6 |
-| `android16-6.12` | 6.12 |
+| 文件 | Android / 内核 |
+|---|---|
+| `zram-lkm-arm64-<版本>.zip` | Android 12 - 16 / 5.10、5.15、6.1、6.6、6.12（7 个 KMI） |
+
+`zram-lkm-arm64-<版本>.zip` 是唯一的模块包：里面带全部 7 个 KMI
+（`android12-5.10`、`android13-5.10`、`android13-5.15`、`android14-5.15`、
+`android14-6.1`、`android15-6.6`、`android16-6.12`）的构建产物，开机时按
+`uname -r` 自动选。不再提供按 KMI 拆分的 zip。
 
 **仅 arm64。**
 

@@ -15,7 +15,7 @@
 
 | Document | What it covers |
 |----------|----------------|
-| [Releases](../../releases/latest) | pre-release downloads: combined + per-KMI zips + source snapshot |
+| [Releases](../../releases/latest) | pre-release downloads: the combined module zip + source snapshot |
 | [Supported KMI](#9-supported-kmi) | the exact per-KMI build matrix |
 | [Algorithms](docs/ZRAM-ALGORITHMS.md) | the seven names zram can use, and why most are missing |
 | [Changelog](docs/CHANGELOG.md) | what each release fixed |
@@ -296,9 +296,9 @@ everything; it gained only the shell-side savings, which is why it moved less.
 
 ## 5. Install
 
-Download `zram-lkm-<version>-arm64.zip` (all KMIs) or
-`zram-lkm-<version>-<kmi>-arm64.zip` (single KMI) — for example
-`zram-lkm-v0.1.4-arm64.zip` — flash it in KernelSU / Magisk, reboot.
+Download `zram-lkm-<version>-arm64.zip` — for example
+`zram-lkm-v0.1.4-arm64.zip`, the one package that covers all KMIs — flash it in
+KernelSU / Magisk, reboot.
 
 The module **only loads the modules** during `post-fs-data`; it does not touch
 your zram configuration — see below for why.
@@ -474,15 +474,14 @@ which is why this project stays in that row.
 
 ## 9. Supported KMI
 
-| KMI | Kernel |
-|-----|--------|
-| `android12-5.10` | 5.10 |
-| `android13-5.10` | 5.10 |
-| `android13-5.15` | 5.15 |
-| `android14-5.15` | 5.15 |
-| `android14-6.1` | 6.1 |
-| `android15-6.6` | 6.6 |
-| `android16-6.12` | 6.12 |
+| File | Android / kernel |
+|---|---|
+| `zram-lkm-arm64-<version>.zip` | Android 12 - 16 / 5.10, 5.15, 6.1, 6.6, 6.12 (7 KMIs) |
+
+`zram-lkm-arm64-<version>.zip` is the only package: it carries the build for
+all 7 KMIs (`android12-5.10`, `android13-5.10`, `android13-5.15`,
+`android14-5.15`, `android14-6.1`, `android15-6.6`, `android16-6.12`) and picks
+the right one at boot from `uname -r`. There is no per-KMI zip to choose from.
 
 **arm64 only.**
 
