@@ -1,4 +1,4 @@
-## v0.2.0 - 2026-12-20
+## v0.2.0
 
 `versionCode` 20261220.
 
@@ -35,7 +35,7 @@ the `zram_list` unload use-after-free were all found and fixed here.
 
 ---
 
-## v0.2.0 - 2026-12-20
+## v0.2.0
 
 `versionCode` 20261220。
 

@@ -245,6 +245,23 @@ jobs:
           # 不影响其它模块。
           cp dist/*.ko "$STAGE/ko/"
 
+          # versionCode 必须和包内 module.prop 完全一致，release.yml 的
+          # publish-meta 靠 dist/version-code.txt 把它写进 update.json。
+          # KernelSU 把 versionCode 当 Kotlin Int 解析，超出 int32 会直接
+          # 失败，所以这里先挡住。
+          VC=$(sed -n 's/^versionCode=//p' "$STAGE/module.prop" | head -1)
+          if ! printf '%s' "$VC" | grep -Eq '^[0-9]+$'; then
+            echo "::error::module.prop 里的 versionCode 不是数字: $VC"
+            exit 1
+          fi
+          if [ "$VC" -gt 2147483647 ]; then
+            echo "::error::versionCode $VC 超出 int32，KernelSU 无法解析"
+            exit 1
+          fi
+          printf '%s\n' "$VC" > "$GITHUB_WORKSPACE/dist/version-code.txt"
+          printf '%s\n' "$VER" > "$GITHUB_WORKSPACE/dist/version-name.txt"
+          echo "versionCode for update.json: $VC"
+
           # zip -1：.ko 是 ELF，-9 只能多压 9% 却慢十几倍。
           ( cd "$STAGE" && zip -qr1 "$GITHUB_WORKSPACE/dist/zram-lkm-$VER-arm64.zip" . )
 

@@ -95,3 +95,76 @@ jobs:
             --prerelease \
             --notes-file notes.md \
             dist/*.zip dist/source-*.tar.gz
+
+  # ---------------------------------------------------------------------------
+  # 发布后同步 update.json 与 docs/CHANGELOG-latest.md
+  #
+  # KernelSU 的更新弹窗读这两样：update.json 的 versionCode 决定是否提示更新，
+  # changelog 决定弹窗里显示什么。两样都从构建产物和 CHANGELOG 里取，不再手写：
+  #   versionCode  <- dist/version-code.txt（build.yml 打包时写入，与包内一致）
+  #   changelog    <- docs/CHANGELOG.md + docs/CHANGELOG.zh-CN.md 的当前版本条目
+  # 提交带 [skip ci]，避免再触发一轮 CI。
+  # ---------------------------------------------------------------------------
+  publish-meta:
+    name: Update release metadata
+    needs: [publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v6
+        with:
+          ref: main
+
+      - name: Download build metadata
+        uses: actions/download-artifact@v8
+        with:
+          name: zram-lkm-dist
+          path: dist
+
+      - name: Generate update.json and CHANGELOG-latest.md
+        env:
+          DISPATCH_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$DISPATCH_TAG"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+            echo "::error::非法 tag 名: $TAG"
+            exit 1
+          fi
+          echo "tag: $TAG"
+          test -f dist/version-code.txt || {
+            echo "::error::dist/version-code.txt 缺失 —— build.yml 的打包步骤没写它，"
+            echo "::error::无法保证 update.json 与包内 versionCode 一致"
+            exit 1
+          }
+          test -f dist/version-name.txt || {
+            echo "::error::dist/version-name.txt 缺失"
+            exit 1
+          }
+          PKG_VERSION=$(cat dist/version-name.txt)
+          if [ "$PKG_VERSION" != "$TAG" ]; then
+            echo "::error::tag $TAG 与包内 module.prop 的 version=$PKG_VERSION 不一致"
+            exit 1
+          fi
+          python3 scripts/gen_release_meta.py --version "$TAG" --dist dist
+
+      - name: Commit metadata
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add docs/CHANGELOG-latest.md update.json
+          if git diff --cached --quiet; then
+            echo "metadata unchanged, skipping commit"
+          else
+            git commit -m "release: sync update.json and CHANGELOG-latest.md [skip ci]"
+            git push
+            echo "pushed"
+          fi
