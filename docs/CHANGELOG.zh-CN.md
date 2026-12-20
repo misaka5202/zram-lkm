@@ -13,6 +13,36 @@
 `10001`–`10003` 这种小数字；如果新版本继续用小数字，KernelSU 更新器会认为
 版本更低而不推送。日期编码天然单调递增，不会再因版本重置而倒退。
 
+## v0.2.0
+
+`versionCode` 20261220。
+
+### 新增
+
+**CI 里的功能性 QEMU 矩阵。** 现在每次 push 和 PR 都会构建全部 7 个 KMI，
+并逐个在 QEMU 里启动（`qemu.yml`）：压缩算法在 legacy `comp` 与
+`scomp`/`acomp` 两种接口上的往返、每个算法的 zram 端到端读写、带 guard 字节的
+畸形输入 fuzz、4 线程压力、3 轮加载/卸载、卸载竞态检查，以及可选的跨 KMI
+改写测试。5.10 的 CFI/BTI 崩溃、旧版 zstd 接口问题和 `zram_list` 卸载
+use-after-free 都是在这里发现并修掉的。
+
+### 变更
+
+- **只发一个 zip。** 不再提供按 KMI 拆分的包；合并包
+  `zram-lkm-<版本>-arm64.zip` 按 `uname -r` 选。
+- 模块脚本注释全部改为英文。
+- 删除 842 的调试统计和 `pr_debug` 输出。
+
+### 修复
+
+- `zstdn` 在 5.10/5.15 上改用原始 `ZSTD_*` 接口，能正常编译。
+- `lz4k_oplus` 不再声明与语句混写（旧内核带 `-Werror`）。
+- 5.10/5.15 上 `zr_lookup`、`lz4hc`、`zstdn`、`zram_list` 运行期解析调用的
+  CFI 检查。
+- `zram_list` 的 trampoline 改用直接分支返回以通过 BTI 检查；6.10+ 解析
+  `__vmalloc_node_range_noprof`；挂钩后持有自身模块引用，不能再被卸载成
+  use-after-free。
+
 ## v0.1.7
 
 `versionCode` 20261207。

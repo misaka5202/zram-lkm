@@ -297,7 +297,7 @@ everything; it gained only the shell-side savings, which is why it moved less.
 ## 5. Install
 
 Download `zram-lkm-<version>-arm64.zip` — for example
-`zram-lkm-v0.1.4-arm64.zip`, the one package that covers all KMIs — flash it in
+`zram-lkm-v0.2.0-arm64.zip`, the one package that covers all KMIs — flash it in
 KernelSU / Magisk, reboot.
 
 The module **only loads the modules** during `post-fs-data`; it does not touch
@@ -521,11 +521,12 @@ Two workflows, deliberately separate:
 
 | Workflow | Trigger | Publishes? |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | push to `main`, pull request, manual | No — artifacts only. Builds **one** KMI by default (`android14-6.1`); pass `full_matrix: true` for all seven |
+| [`ci.yml`](.github/workflows/ci.yml) | push to `main`, pull request, manual | No — artifacts only. Runs the **full 7-KMI** build matrix and the QEMU functional suite |
 | [`release.yml`](.github/workflows/release.yml) | tag `vX.Y.Z`, manual with a tag | Yes — **pre-release only** |
 
-Both call the reusable [`build.yml`](.github/workflows/build.yml), which only
-compiles and packages. A green CI check therefore can never put an artifact in
+CI calls the reusable [`build.yml`](.github/workflows/build.yml) (compile and
+package) and [`qemu.yml`](.github/workflows/qemu.yml) (boot every KMI under QEMU
+and run the functional tests). A green CI check can never put an artifact in
 front of users, and every release corresponds to a tag someone chose.
 
 ```sh

@@ -263,7 +263,7 @@ zstdn zstdn_o`）里只要有一个是内核提供了、却没出现在 `comp_al
 
 ## 5. 安装
 
-下载 `zram-lkm-<版本>-arm64.zip`，例如 `zram-lkm-v0.1.4-arm64.zip`（一个包覆盖
+下载 `zram-lkm-<版本>-arm64.zip`，例如 `zram-lkm-v0.2.0-arm64.zip`（一个包覆盖
 全部 KMI），在 KernelSU / Magisk 管理器里刷入，重启。
 
 模块在 `post-fs-data` 阶段**只加载模块**，不改动你的 zram 配置 —— 理由见下。
@@ -479,13 +479,15 @@ zcat /proc/config.gz | grep -E '^CONFIG_ZRAM=|^CONFIG_ZSMALLOC='
 
 | 工作流 | 触发 | 是否发布 |
 |---|---|---|
-| [`ci.yml`](https://github.com/misaka5202/zram-lkm/blob/main/.github/workflows/ci.yml) | push 到 main、PR、手动 | 否，只留 artifact。**默认只编一个 KMI**（android14-6.1），要全量传 `full_matrix: true` |
+| [`ci.yml`](https://github.com/misaka5202/zram-lkm/blob/main/.github/workflows/ci.yml) | push 到 main、PR、手动 | 否，只留 artifact。跑**全 7 个 KMI** 的构建矩阵和 QEMU 功能测试 |
 | [`release.yml`](https://github.com/misaka5202/zram-lkm/blob/main/.github/workflows/release.yml) | 打 tag `vX.Y.Z`、手动指定 tag | 是，**只发预览版** |
 
-两者都调用可复用的
-[`build.yml`](https://github.com/misaka5202/zram-lkm/blob/main/.github/workflows/build.yml)，
-那个只负责编译打包。把发布从 CI 里拿掉，意味着 CI 绿灯永远不会把坏产物推到
-用户面前，而每次发布都对应某个人主动打的 tag。
+CI 调用可复用的
+[`build.yml`](https://github.com/misaka5202/zram-lkm/blob/main/.github/workflows/build.yml)
+（编译打包）和
+[`qemu.yml`](https://github.com/misaka5202/zram-lkm/blob/main/.github/workflows/qemu.yml)
+（逐个 KMI 启动 QEMU 跑功能测试）。把发布从 CI 里拿掉，意味着 CI 绿灯永远不会
+把坏产物推到用户面前，而每次发布都对应某个人主动打的 tag。
 
 ```sh
 git tag v0.1.0

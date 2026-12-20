@@ -17,6 +17,38 @@ KernelSU updater decide the new build is *older* and never push it. Date
 encoding is monotonic by construction, so a version reset cannot move it
 backwards.
 
+## v0.2.0
+
+`versionCode` 20261220.
+
+### Added
+
+**A functional QEMU matrix in CI.** Every push and pull request now builds all
+7 KMIs and boots each one under QEMU (`qemu.yml`): compressor round-trip through
+both the legacy `comp` and the `scomp`/`acomp` interfaces, zram end-to-end
+write/read with each algorithm, malformed-input fuzzing with guard bytes,
+4-thread stress, three load/unload cycles, an unload race check, and an optional
+cross-KMI retarget trial. The 5.10 CFI/BTI failures, the old zstd API usage and
+the `zram_list` unload use-after-free were all found and fixed here.
+
+### Changed
+
+- **One zip only.** Releases no longer ship per-KMI packages; the combined
+  `zram-lkm-<version>-arm64.zip` picks the right build from `uname -r`.
+- Module script comments are English throughout.
+- 842's debug statistics and `pr_debug` traces are removed.
+
+### Fixed
+
+- `zstdn` builds on 5.10/5.15 by using the raw `ZSTD_*` API there.
+- `lz4k_oplus` no longer mixes declarations and code (old kernels build with
+  `-Werror`).
+- CFI checks on runtime-resolved calls in `zr_lookup`, `lz4hc`, `zstdn` and
+  `zram_list` (5.10/5.15).
+- `zram_list`'s trampoline returns with a direct branch so BTI kernels accept
+  it, resolves `__vmalloc_node_range_noprof` on 6.10+, and pins its own module
+  once hooked so it cannot be unloaded into a use-after-free.
+
 ## v0.1.7
 
 `versionCode` 20261207.
