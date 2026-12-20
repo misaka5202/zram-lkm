@@ -77,7 +77,10 @@ static unsigned long zr_lookup_probe(const char *name)
 	return addr;
 }
 
-static unsigned long zr_lookup(const char *name)
+/* 通过函数指针调用 kallsyms_lookup_name，必须有 __nocfi：
+ * CONFIG_CFI_CLANG 会对间接调用点做类型哈希校验，我们强转的签名
+ * 与内核里的真实签名不一致，5.10 上会直接 CFI failure panic。 */
+static __nocfi unsigned long zr_lookup(const char *name)
 {
 	unsigned long addr = 0;
 
