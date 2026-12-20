@@ -10,6 +10,12 @@
 Module.symvers
 modules.order
 
+# QEMU smoke test scratch (scripts/qemu_init.c + mk_qemu_initramfs.py)
+out/
+qemu-out/
+qemu-mods/
+qemu-console.log
+
 # kernel build artifacts
 *.o
 *.o.d

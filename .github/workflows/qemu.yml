@@ -1,0 +1,282 @@
+name: QEMU boot smoke test
+run-name: QEMU smoke · ${{ inputs.kmis || 'all KMI' }}
+
+# CI-only: build every zram compressor module for one KMI, boot that KMI's DDK
+# kernel under QEMU with the modules in the initramfs, and check that each one
+# loads. It never packages a module zip and never publishes anything.
+#
+# 只做构建与测试：为每个 KMI 编译全部压缩算法模块，在 QEMU 里启动同一棵 DDK
+# 内核树编出来的 Image，用 initramfs 里的 init 逐个 insmod 并检查结果。
+# 不打包模块 zip，不发布任何东西。
+
+on:
+  workflow_dispatch:
+    inputs:
+      kmis:
+        description: '逗号分隔的 KMI 列表，留空=全部 / comma-separated KMIs (empty = all)'
+        required: false
+        type: string
+        default: ''
+      ddk_release:
+        description: 'DDK 镜像 release 标签 / DDK image release tag'
+        required: false
+        type: string
+        default: '20260828'
+  workflow_call:
+    inputs:
+      kmis:
+        description: 'Comma-separated KMIs (empty = all)'
+        required: false
+        type: string
+        default: ''
+      ddk_release:
+        description: 'DDK image release tag'
+        required: false
+        type: string
+        default: '20260828'
+
+permissions:
+  contents: read
+
+env:
+  TZ: Asia/Shanghai
+  DEFAULT_KMIS: 'android12-5.10,android13-5.10,android13-5.15,android14-5.15,android14-6.1,android15-6.6,android16-6.12'
+
+jobs:
+  prepare:
+    name: Prepare matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - name: Compute KMI matrix
+        id: set
+        env:
+          REQUESTED: ${{ inputs.kmis }}
+        run: |
+          set -euo pipefail
+          kmis="${REQUESTED:-$DEFAULT_KMIS}"
+          # strategy.matrix 必须是映射；空 matrix 会让 boot job 根本不创建。
+          json=$(printf '%s' "$kmis" | tr ',' '\n' | sed '/^$/d' \
+                 | tr -d ' ' | jq -R . | jq -s -c '{kmi: .}')
+          echo "matrix=$json" >> "$GITHUB_OUTPUT"
+          echo "KMI list: $kmis"
+          echo "matrix JSON: $json"
+          [ "$json" != "[]" ] || { echo "::error::KMI matrix is empty"; exit 1; }
+
+  boot:
+    name: Build + boot (${{ matrix.kmi }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-${{ inputs.ddk_release }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Compile modules
+        env:
+          KMI: ${{ matrix.kmi }}
+        run: |
+          set -uo pipefail
+          KDIR="/opt/ddk/kdir/$KMI"
+          test -d "$KDIR" || { echo "::error::DDK 目录不存在 / DDK dir missing: $KDIR"; ls /opt/ddk/kdir; exit 1; }
+          chmod +x "$GITHUB_WORKSPACE/scripts/build_modules.sh"
+          bash "$GITHUB_WORKSPACE/scripts/build_modules.sh" \
+            "$KMI" "$KDIR" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/out"
+
+          # build_modules.sh 对单项失败只告警；矩阵测试要的是明确的红/绿，
+          # 所以这里把缺产物升级为失败，编译器错误仍留在上面的日志里。
+          # build_modules.sh only warns per module; the matrix wants a clear
+          # red/green, so a missing artifact fails here (compile error is above).
+          missing=0
+          for m in lz4k lz4kd lz4k_oplus lz4hc 842 zstdn zram_list; do
+            if ! compgen -G "$GITHUB_WORKSPACE/out/$m-*.ko" > /dev/null; then
+              echo "::error::$m @$KMI 编译失败 / failed to build"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+
+      - name: Locate kernel image
+        env:
+          KMI: ${{ matrix.kmi }}
+        run: |
+          set -uo pipefail
+          KDIR="/opt/ddk/kdir/$KMI"
+          mkdir -p "$GITHUB_WORKSPACE/qemu-out"
+          echo "=== KDIR contents (top level) ==="
+          ls -la "$KDIR" | head -40 || true
+          echo "=== arch/arm64/boot ==="
+          ls -la "$KDIR/arch/arm64/boot" 2>/dev/null | head -20 || echo "(missing)"
+          echo "=== vmlinux / System.map ==="
+          ls -la "$KDIR/vmlinux" "$KDIR/System.map" 2>/dev/null || true
+          echo "=== relevant .config ==="
+          grep -E '^CONFIG_(MODULES|MODULE_SIG|MODULE_SIG_FORCE|MODULE_SIG_ALL|MODVERSIONS|DEVTMPFS|BLK_DEV_INITRD|SERIAL_AMBA_PL011|SERIAL_AMBA_PL011_CONSOLE|KALLSYMS|KPROBES|STRICT_MODULE_RWX|MODULE_UNLOAD|CRYPTO_LZ4HC|CRYPTO_842|ZRAM)=' \
+               "$KDIR/.config" || echo "no .config"
+
+          IMG=""
+          if [ -f "$KDIR/arch/arm64/boot/Image" ]; then
+            IMG="$KDIR/arch/arm64/boot/Image"
+          elif [ -f "$KDIR/arch/arm64/boot/Image.gz" ]; then
+            gunzip -c "$KDIR/arch/arm64/boot/Image.gz" > "$GITHUB_WORKSPACE/qemu-out/Image"
+            IMG="$GITHUB_WORKSPACE/qemu-out/Image"
+          elif [ -f "$KDIR/vmlinux" ]; then
+            # DDK 只给链接好的 vmlinux，没有 arch/arm64/boot/Image。
+            # Image 本来就是 vmlinux 的 objcopy（arch/arm64/boot/Makefile），
+            # 直接做这一步，避免触发整棵内核重编。
+            # The DDK ships a linked vmlinux but no arch/arm64/boot/Image,
+            # so do the objcopy directly instead of a full rebuild.
+            llvm-objcopy -O binary -R .note -R .note.gnu.build-id -R .comment -S \
+              "$KDIR/vmlinux" "$GITHUB_WORKSPACE/qemu-out/Image"
+            IMG="$GITHUB_WORKSPACE/qemu-out/Image"
+          fi
+          if [ ! -f "$IMG" ]; then
+            echo "::error::DDK 树里没有可启动的内核镜像 / no bootable kernel Image in the DDK tree"
+            exit 1
+          fi
+          if [ "$IMG" != "$GITHUB_WORKSPACE/qemu-out/Image" ]; then
+            cp "$IMG" "$GITHUB_WORKSPACE/qemu-out/Image"
+          fi
+          ls -la "$GITHUB_WORKSPACE/qemu-out/Image"
+
+      - name: Build init and initramfs
+        env:
+          KMI: ${{ matrix.kmi }}
+        run: |
+          set -euxo pipefail
+          MODS="$GITHUB_WORKSPACE/qemu-mods"
+          rm -rf "$MODS" && mkdir -p "$MODS"
+          LIST="$GITHUB_WORKSPACE/qemu-out/modules.list"
+          : > "$LIST"
+
+          # 加载顺序：压缩算法 → zram_list 最后。zram_list 钩的是 zram 里的
+          # zcomp_available_show，挂不上会自己重试并静默放弃，放最后最干净。
+          # Load order: compressors first, zram_list last (it hooks zram and
+          # gives up silently when the target is not there yet).
+          for m in lz4k lz4kd lz4k_oplus lz4hc 842 zstdn zram_list; do
+            f=$(ls "$GITHUB_WORKSPACE/out/$m-"*.ko 2>/dev/null | head -1 || true)
+            if [ -z "${f:-}" ] || [ ! -f "$f" ]; then
+              echo "::warning::$m @$KMI 没有产物，跳过 / no artifact, skipped"
+              continue
+            fi
+            case "$m" in
+              lz4k)       p=10 ;;
+              lz4kd)      p=11 ;;
+              lz4k_oplus) p=12 ;;
+              lz4hc)      p=20 ;;
+              842)        p=21 ;;
+              zstdn)      p=22 ;;
+              zram_list)  p=90 ;;
+            esac
+            n="$p-$(basename "$f")"
+            cp "$f" "$MODS/$n"
+            echo "$n" >> "$LIST"
+          done
+
+          if [ ! -s "$LIST" ]; then
+            echo "::error::没有任何 .ko 可加载 / no .ko to load"
+            exit 1
+          fi
+          ls -la "$MODS"
+
+          clang --target=aarch64-linux-gnu -O2 -ffreestanding -nostdlib -static \
+                -fno-stack-protector -fno-builtin -fno-pic -no-pie \
+                -o "$GITHUB_WORKSPACE/qemu-out/init" "$GITHUB_WORKSPACE/scripts/qemu_init.c"
+          file "$GITHUB_WORKSPACE/qemu-out/init" || true
+
+          python3 "$GITHUB_WORKSPACE/scripts/mk_qemu_initramfs.py" \
+            --init "$GITHUB_WORKSPACE/qemu-out/init" \
+            --mods "$MODS" \
+            --out "$GITHUB_WORKSPACE/qemu-out/initramfs.cpio.gz"
+
+      - name: Upload boot inputs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: qemu-${{ matrix.kmi }}
+          path: qemu-out/
+          if-no-files-found: warn
+
+  run:
+    name: QEMU (${{ matrix.kmi }})
+    needs: [prepare, boot]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Download boot inputs
+        uses: actions/download-artifact@v8
+        with:
+          name: qemu-${{ matrix.kmi }}
+          path: qemu-out
+
+      - name: Install QEMU
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm
+
+      - name: Boot
+        run: |
+          set -uo pipefail
+          timeout --signal=KILL 240 qemu-system-aarch64 \
+            -M virt -cpu max -m 2048 -smp 2 -nographic -no-reboot \
+            -kernel qemu-out/Image \
+            -initrd qemu-out/initramfs.cpio.gz \
+            -append "console=ttyAMA0 rdinit=/init panic=1 loglevel=7" \
+            > qemu-console.log 2>&1 || true
+          echo "=== console tail ==="
+          tail -n 120 qemu-console.log
+
+      - name: Check module load results
+        run: |
+          set -uo pipefail
+          fail=0
+          # 串口输出是 CRLF，比较前先去掉 \r。
+          # The serial console is CRLF, so strip the trailing \r.
+          if ! grep -aq QEMU_SMOKE_DONE qemu-console.log; then
+            echo "::error::内核没有走到 QEMU_SMOKE_DONE（panic 或控制台不可用）/ the kernel never reached QEMU_SMOKE_DONE (panic or no console)"
+            fail=1
+          fi
+
+          total=0
+          ok=0
+          while IFS= read -r m; do
+            [ -n "$m" ] || continue
+            total=$((total + 1))
+            # 内核日志会插进 init 的分行输出里，所以取 RESULT 行及其后三行，
+            # 窗口到下一个 RESULT 行截止。
+            # Kernel log interleaves with the init's multi-part line, so take
+            # the RESULT line plus the next three, stopping at the next RESULT.
+            line=$(grep -aA3 -F "RESULT $m " qemu-console.log | head -4 | tr -d '\r' \
+                   | awk 'NR > 1 && /^RESULT/ { exit } { print }')
+            echo "$m: $(printf '%s' "$line" | head -1)"
+            if printf '%s' "$line" | grep -q "rc=0 ok"; then
+              ok=$((ok + 1))
+            else
+              echo "::error::$m 没有加载 / did not load"
+              fail=1
+            fi
+          done < qemu-out/modules.list
+
+          echo "loaded $ok/$total modules on ${{ matrix.kmi }}"
+          {
+            echo "### QEMU ${{ matrix.kmi }}"
+            echo
+            echo "loaded $ok/$total modules"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $fail
+
+      - name: Upload console log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: qemu-console-${{ matrix.kmi }}
+          path: qemu-console.log
+          if-no-files-found: warn
