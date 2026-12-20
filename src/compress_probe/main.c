@@ -27,7 +27,7 @@
 
 #include <linux/module.h>
 #include <linux/kernel.h>
-#include <linux/kthread.h>
+#include <linux/workqueue.h>
 #include <linux/string.h>
 #include <linux/slab.h>
 #include <linux/crypto.h>
@@ -281,6 +281,7 @@ static void test_acomp(const char *name)
 #define STRESS_ITERS 200
 
 struct stress_arg {
+	struct work_struct work;
 	const char *name;
 	int api;	/* 0 = comp, 1 = acomp */
 	int iters;
@@ -288,9 +289,9 @@ struct stress_arg {
 	int fail;
 };
 
-static int stress_fn(void *data)
+static void stress_work(struct work_struct *w)
 {
-	struct stress_arg *a = data;
+	struct stress_arg *a = container_of(w, struct stress_arg, work);
 	u8 *s, *c, *d;
 	int i;
 
@@ -361,7 +362,6 @@ out:
 	kfree(s);
 	kfree(c);
 	kfree(d);
-	return 0;
 }
 
 static void stress_run(const char *name)
@@ -369,30 +369,35 @@ static void stress_run(const char *name)
 	int api;
 
 	for (api = 0; api < 2; api++) {
-		struct task_struct *ts[STRESS_THREADS];
+		struct workqueue_struct *wq;
 		struct stress_arg args[STRESS_THREADS];
-		int i, started = 0, ok = 0, fail = 0;
+		int i, ok = 0, fail = 0;
 
+		/* WQ_UNBOUND + max_active = 线程数：4 个 work 真并发 */
+		wq = alloc_workqueue("zram-stress", WQ_UNBOUND, STRESS_THREADS);
+		if (!wq) {
+			pr_err("STRESS %s api=%s wq=fail\n",
+			       name, api ? "acomp" : "comp");
+			continue;
+		}
 		for (i = 0; i < STRESS_THREADS; i++) {
+			INIT_WORK(&args[i].work, stress_work);
 			args[i].name = name;
 			args[i].api = api;
 			args[i].iters = STRESS_ITERS;
 			args[i].ok = 0;
 			args[i].fail = 0;
-			ts[i] = kthread_run(stress_fn, &args[i], "zram-stress");
-			if (!IS_ERR(ts[i]))
-				started++;
+			queue_work(wq, &args[i].work);
 		}
-		for (i = 0; i < STRESS_THREADS; i++)
-			if (!IS_ERR(ts[i]))
-				kthread_stop(ts[i]);
+		flush_workqueue(wq);
+		destroy_workqueue(wq);
 		for (i = 0; i < STRESS_THREADS; i++) {
 			ok += args[i].ok;
 			fail += args[i].fail;
 		}
 		pr_info("STRESS %s api=%s threads=%d iters=%d ok=%d fail=%d\n",
-			name, api ? "acomp" : "comp", started, STRESS_ITERS,
-			ok, fail);
+			name, api ? "acomp" : "comp", STRESS_THREADS,
+			STRESS_ITERS, ok, fail);
 	}
 }
 
