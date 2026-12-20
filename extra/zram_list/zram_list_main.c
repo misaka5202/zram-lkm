@@ -117,7 +117,7 @@ static bool zl_reachable(unsigned long from, unsigned long to);
  * vmap 树只跟踪它自己分配出去的区域，内核镜像的静态映射它并不知道，所以
  * 窗口必须先夹到镜像之外，否则分配器会把正在执行的代码页当空闲分出来。
  */
-static void *zl_alloc_near(unsigned long near, size_t size)
+static __nocfi void *zl_alloc_near(unsigned long near, size_t size)
 {
 	unsigned long img_s, img_e;
 	void *mem;
