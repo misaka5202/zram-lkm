@@ -13,6 +13,7 @@
 typedef unsigned long u64;
 typedef long s64;
 
+#define SYS_MKNODAT 33
 #define SYS_MOUNT 40
 #define SYS_OPENAT 56
 #define SYS_CLOSE 57
@@ -26,8 +27,11 @@ typedef long s64;
 
 #define AT_FDCWD (-100)
 #define O_RDONLY 0
+#define O_WRONLY 1
+#define O_RDWR 2
 #define SEEK_SET 0
 #define SEEK_END 2
+#define S_IFBLK 0060000
 #define MAX_MODULES 32
 #define NAME_MAX 160
 #define MODBUF_SIZE (4UL * 1024 * 1024)
@@ -221,6 +225,227 @@ static long load_one(const char *name)
 	return rc;
 }
 
+/* ------------------------------------------------------------- zram 功能测试 ---
+ * 模块能加载只说明符号齐了。这一段在 /sys/block/zram0 出现时真的建一个 zram
+ * 设备：读 comp_algorithm（顺带验证 zram_list 的钩子）、给每个算法设
+ * disksize，写入 8K 再读回逐字节比较。没有 zram 就打印 ZRAM absent。
+ */
+
+static int same_bytes(const void *a, const void *b, unsigned long n)
+{
+	const unsigned char *x = a, *y = b;
+
+	while (n--)
+		if (*x++ != *y++)
+			return 0;
+	return 1;
+}
+
+static int starts_with(const char *s, const char *p, unsigned long n)
+{
+	unsigned long i;
+
+	for (i = 0; i < n; i++)
+		if (s[i] != p[i])
+			return 0;
+	return 1;
+}
+
+/* 名字按 token 匹配：lz4k 不能因为在 lz4kd 里出现而算命中 */
+static int has_token(const char *hay, const char *needle)
+{
+	unsigned long n = slen(needle);
+	const char *p;
+
+	for (p = hay; *p; p++) {
+		char prev = p == hay ? ' ' : p[-1];
+		char next;
+
+		if (prev != ' ' && prev != '[' && prev != '\n')
+			continue;
+		if (slen(p) < n)
+			continue;
+		next = p[n];
+		if (next != 0 && next != ' ' && next != ']' && next != '\n')
+			continue;
+		if (starts_with(p, needle, n))
+			return 1;
+	}
+	return 0;
+}
+
+static long open_path(const char *path, int flags)
+{
+	return sc5(SYS_OPENAT, AT_FDCWD, (long)path, flags, 0, 0);
+}
+
+static int write_all(long fd, const void *buf, unsigned long len)
+{
+	const char *p = buf;
+	unsigned long done = 0;
+
+	while (done < len) {
+		long r = sc5(SYS_WRITE, fd, (long)(p + done), len - done, 0, 0);
+
+		if (r <= 0)
+			return -1;
+		done += r;
+	}
+	return 0;
+}
+
+static int write_file(const char *path, const char *s)
+{
+	long fd = open_path(path, O_WRONLY);
+	int ret;
+
+	if (fd < 0)
+		return -1;
+	ret = write_all(fd, s, slen(s));
+	sc5(SYS_CLOSE, fd, 0, 0, 0, 0);
+	return ret;
+}
+
+static long read_file(const char *path, char *buf, unsigned long cap)
+{
+	long fd, total = 0;
+
+	fd = open_path(path, O_RDONLY);
+	if (fd < 0)
+		return fd;
+	while (total < (long)cap - 1) {
+		long r = sc5(SYS_READ, fd, (long)(buf + total), cap - 1 - total, 0, 0);
+
+		if (r <= 0)
+			break;
+		total += r;
+	}
+	sc5(SYS_CLOSE, fd, 0, 0, 0, 0);
+	while (total > 0 && (buf[total - 1] == '\n' || buf[total - 1] == '\r'))
+		total--;
+	buf[total] = 0;
+	return total;
+}
+
+static int parse_int(const char **pp)
+{
+	const char *p = *pp;
+	int v = 0;
+
+	while (*p >= '0' && *p <= '9') {
+		v = v * 10 + (*p - '0');
+		p++;
+	}
+	*pp = p;
+	return v;
+}
+
+/* zram 是动态块设备号：从 sysfs 读 major:minor，devtmpfs 没挂上时自己 mknod */
+static void make_zram_node(void)
+{
+	char buf[64];
+	const char *p = buf;
+	int major, minor;
+	unsigned long dev;
+
+	if (read_file("/sys/class/block/zram0/dev", buf, sizeof(buf)) <= 0)
+		return;
+	major = parse_int(&p);
+	if (*p == ':')
+		p++;
+	minor = parse_int(&p);
+	dev = (unsigned long)(minor & 0xff) | ((unsigned long)major << 8) |
+	      ((unsigned long)(minor & ~0xff) << 12);
+	sc5(SYS_MKNODAT, AT_FDCWD, (long)"/dev/zram0", S_IFBLK | 0600,
+	    (long)dev, 0);
+}
+
+static int zram_io(const char *name)
+{
+	static unsigned char data[8192];
+	static unsigned char back[8192];
+	long fd, got = 0;
+	unsigned long i;
+	int ok;
+
+	for (i = 0; i < sizeof(data); i++)
+		data[i] = (unsigned char)((i % 97) < 50 ? 'A' + (i % 26)
+						       : (i * 7 + 3));
+	fd = open_path("/dev/zram0", O_RDWR);
+	if (fd < 0) {
+		puts_("ZRAM "); puts_(name); puts_(" open=fail\n");
+		return -1;
+	}
+	write_all(fd, data, sizeof(data));
+	/* 丢掉页缓存，读回时必须真的走 zram 解压，而不是命中写缓存 */
+	write_file("/proc/sys/vm/drop_caches", "3");
+	sc5(SYS_LSEEK, fd, 0, SEEK_SET, 0, 0);
+	while (got < (long)sizeof(back)) {
+		long r = sc5(SYS_READ, fd, (long)(back + got),
+			     sizeof(back) - got, 0, 0);
+
+		if (r <= 0)
+			break;
+		got += r;
+	}
+	sc5(SYS_CLOSE, fd, 0, 0, 0, 0);
+	ok = got == (long)sizeof(back) &&
+	     same_bytes(data, back, sizeof(back));
+	puts_("ZRAM "); puts_(name);
+	puts_(ok ? " io=ok match=ok\n" : " io=fail match=fail\n");
+	return ok ? 0 : -1;
+}
+
+static const char *const test_algs[] = {
+	"lz4k", "lz4kd", "lz4k_oplus", "lz4hc", "842", "zstdn",
+};
+
+static void zram_tests(void)
+{
+	char list[1024];
+	int i;
+
+	if (read_file("/sys/class/block/zram0/dev", list, sizeof(list)) <= 0) {
+		/* 新内核不一定在模块加载时就建好第一个设备 */
+		write_file("/sys/class/zram-control/hot_add", "1");
+		if (read_file("/sys/class/block/zram0/dev", list,
+			      sizeof(list)) <= 0) {
+			puts_("ZRAM absent\n");
+			return;
+		}
+	}
+	make_zram_node();
+
+	if (read_file("/sys/block/zram0/comp_algorithm", list,
+		      sizeof(list)) > 0) {
+		puts_("ZRAM-LIST "); puts_(list); puts_("\n");
+	}
+
+	write_file("/sys/block/zram0/disksize", "16777216");
+	zram_io("default");
+	write_file("/sys/block/zram0/reset", "1");
+
+	for (i = 0; i < (int)(sizeof(test_algs) / sizeof(test_algs[0])); i++) {
+		const char *a = test_algs[i];
+
+		write_file("/sys/block/zram0/reset", "1");
+		if (write_file("/sys/block/zram0/comp_algorithm", a) ||
+		    read_file("/sys/block/zram0/comp_algorithm", list,
+			      sizeof(list)) <= 0 ||
+		    !has_token(list, a)) {
+			puts_("ZRAM "); puts_(a); puts_(" set=fail\n");
+			continue;
+		}
+		puts_("ZRAM "); puts_(a); puts_(" set=ok\n");
+		if (write_file("/sys/block/zram0/disksize", "16777216")) {
+			puts_("ZRAM "); puts_(a); puts_(" disksize=fail\n");
+			continue;
+		}
+		zram_io(a);
+	}
+	write_file("/sys/block/zram0/reset", "1");
+}
+
 void _start(void)
 {
 	char names[MAX_MODULES][NAME_MAX];
@@ -253,6 +478,7 @@ void _start(void)
 			puts_(rc == 0 ? " ok\n" : " fail\n");
 		}
 	}
+	zram_tests();
 	puts_("QEMU_SMOKE_DONE\n");
 
 	sc5(SYS_REBOOT, 0xfee1dead, 672274793, 0x4321fedc, 0, 0);

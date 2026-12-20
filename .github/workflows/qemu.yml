@@ -103,6 +103,46 @@ jobs:
           done
           [ "$missing" -eq 0 ] || exit 1
 
+      - name: Build compression probe
+        env:
+          KMI: ${{ matrix.kmi }}
+        run: |
+          set -euxo pipefail
+          KDIR="/opt/ddk/kdir/$KMI"
+          rm -rf /tmp/probe && mkdir -p /tmp/probe
+          cp -r "$GITHUB_WORKSPACE/src/compress_probe/." /tmp/probe/
+          make -C "$KDIR" M=/tmp/probe modules -j"$(nproc)" 2>&1
+          ls -la /tmp/probe/compress_probe.ko
+
+      - name: Build zram modules from the DDK tree
+        # 终结于 zram-built 标记：失败时后面的功能测试只警告，不影响阶段 1
+        # 的压缩往返结论。
+        # Ends at the zram-built marker: a failure only warns in the functional
+        # step, it does not hide the compressor round-trip results.
+        continue-on-error: true
+        env:
+          KMI: ${{ matrix.kmi }}
+        run: |
+          set -euxo pipefail
+          KDIR="/opt/ddk/kdir/$KMI"
+          rm -rf /tmp/zram /tmp/zsmalloc /tmp/zram-built
+          mkdir -p /tmp/zram /tmp/zsmalloc
+          echo "=== zram related config ==="
+          grep -E '^CONFIG_(ZRAM|ZSMALLOC|CRYPTO_COMPRESS|CRYPTO_SCOMP)' \
+               "$KDIR/.config" || true
+
+          cp "$KDIR"/drivers/block/zram/*.c "$KDIR"/drivers/block/zram/*.h /tmp/zram/
+          printf 'obj-m += zram.o\nzram-y := zcomp.o zram_drv.o\n' > /tmp/zram/Makefile
+          make -C "$KDIR" M=/tmp/zram modules -j"$(nproc)" 2>&1 | tail -n 80
+          ls -la /tmp/zram/zram.ko
+
+          if ! grep -q '^CONFIG_ZSMALLOC=y' "$KDIR/.config"; then
+            cp "$KDIR/mm/zsmalloc.c" /tmp/zsmalloc/
+            printf 'obj-m += zsmalloc.o\n' > /tmp/zsmalloc/Makefile
+            make -C "$KDIR" M=/tmp/zsmalloc modules -j"$(nproc)" 2>&1 | tail -n 80
+          fi
+          touch /tmp/zram-built
+
       - name: Locate kernel image
         env:
           KMI: ${{ matrix.kmi }}
@@ -155,6 +195,11 @@ jobs:
           LIST="$GITHUB_WORKSPACE/qemu-out/modules.list"
           : > "$LIST"
 
+          if [ -f /tmp/zsmalloc/zsmalloc.ko ]; then
+            cp /tmp/zsmalloc/zsmalloc.ko "$MODS/05-zsmalloc.ko"
+            echo "05-zsmalloc.ko" >> "$LIST"
+          fi
+
           # 加载顺序：压缩算法 → zram_list 最后。zram_list 钩的是 zram 里的
           # zcomp_available_show，挂不上会自己重试并静默放弃，放最后最干净。
           # Load order: compressors first, zram_list last (it hooks zram and
@@ -178,6 +223,15 @@ jobs:
             cp "$f" "$MODS/$n"
             echo "$n" >> "$LIST"
           done
+
+          if [ -f /tmp/zram/zram.ko ]; then
+            cp /tmp/zram/zram.ko "$MODS/30-zram.ko"
+            echo "30-zram.ko" >> "$LIST"
+          fi
+          if [ -f /tmp/probe/compress_probe.ko ]; then
+            cp /tmp/probe/compress_probe.ko "$MODS/99-compress_probe.ko"
+            echo "99-compress_probe.ko" >> "$LIST"
+          fi
 
           if [ ! -s "$LIST" ]; then
             echo "::error::没有任何 .ko 可加载 / no .ko to load"
@@ -288,6 +342,74 @@ jobs:
             echo
             echo "loaded $ok/$total modules"
           } >> "$GITHUB_STEP_SUMMARY"
+          exit $fail
+
+      - name: Check compressor round-trip
+        if: steps.download.outcome == 'success'
+        run: |
+          set -uo pipefail
+          fail=0
+          for a in lz4k lz4kd lz4k_oplus lz4hc 842 zstdn zstdn_o; do
+            lines=$(grep -a "FUNC $a " qemu-console.log | tr -d '\r' || true)
+            if [ -z "$lines" ]; then
+              echo "::error::$a: 没有 FUNC 行 / no FUNC line"
+              fail=1
+              continue
+            fi
+            echo "$lines"
+            # 两个接口都分配失败 = 这个算法完全不可达
+            if ! echo "$lines" | grep -q "alloc=ok"; then
+              echo "::error::$a: comp 和 acomp 都无法分配 / unreachable through comp and acomp"
+              fail=1
+            fi
+            # 只要分配成功，往返就必须正确
+            if echo "$lines" | grep -q "alloc=ok.*roundtrip=fail"; then
+              echo "::error::$a: 压缩往返失败 / round-trip failed"
+              fail=1
+            fi
+          done
+          exit $fail
+
+      - name: Check zram functional test
+        if: steps.download.outcome == 'success'
+        run: |
+          set -uo pipefail
+          if ! grep -q '^30-zram' qemu-out/modules.list; then
+            echo "::warning::zram.ko 没有编出来，跳过 zram 端到端 / zram.ko was not built, skipping zram end-to-end"
+            exit 0
+          fi
+          fail=0
+          list=$(grep -a "ZRAM-LIST" qemu-console.log | tr -d '\r' | head -1 || true)
+          if [ -z "$list" ]; then
+            echo "::error::没有 ZRAM-LIST（zram 没加载或 zram_list 钩子没生效）/ no ZRAM-LIST"
+            fail=1
+          else
+            echo "$list"
+            # 只有通过 legacy comp 接口注册的算法才应该出现在 zram 的列表里
+            # （zram_list 用 crypto_has_comp() 判断）。scomp-only 的不算缺失。
+            for a in lz4k lz4kd lz4k_oplus lz4hc 842 zstdn; do
+              if grep -a "FUNC $a api=comp " qemu-console.log | grep -q "alloc=ok"; then
+                if ! echo "$list" | grep -qw "$a"; then
+                  echo "::error::comp_algorithm 列表缺少 $a（zram_list 钩子没生效？）/ $a missing from comp_algorithm"
+                  fail=1
+                fi
+              fi
+            done
+          fi
+          if ! grep -aq "ZRAM default io=ok match=ok" qemu-console.log; then
+            echo "::error::zram 默认算法读写失败 / default zram read/write failed"
+            fail=1
+          fi
+          for a in lz4k lz4kd lz4k_oplus lz4hc 842 zstdn; do
+            if grep -aq "ZRAM $a set=ok" qemu-console.log; then
+              if ! grep -aq "ZRAM $a io=ok match=ok" qemu-console.log; then
+                echo "::error::$a 设置成功但读写不一致 / set but data mismatch"
+                fail=1
+              fi
+            else
+              echo "::warning::$a zram 不接受该算法（set=fail）/ zram rejected $a"
+            fi
+          done
           exit $fail
 
       - name: Upload console log
