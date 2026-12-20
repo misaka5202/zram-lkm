@@ -438,7 +438,7 @@ err_legacy_o:
 	return ret;
 }
 
-static void __exit zstdn_mod_exit(void)
+static void __exit __nocfi zstdn_mod_exit(void)
 {
 	crypto_unregister_scomp(&scomp_zstdn_o);
 	crypto_unregister_scomp(&scomp_zstdn);

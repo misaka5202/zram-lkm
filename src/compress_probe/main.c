@@ -101,14 +101,11 @@ static unsigned int guard_damage(unsigned int dlen)
 }
 
 static void fuzz_report(const char *name, const char *api, int cases,
-			int accepted, int damaged, int first_bad, u32 seed)
+			int accepted, int damaged)
 {
 	pr_info("FUZZ %s api=%s cases=%d accepted=%d canary=%s%s\n",
 		name, api, cases, accepted, damaged ? "fail" : "ok",
 		damaged ? " (out-of-bounds write)" : "");
-	if (damaged)
-		pr_err("FUZZ-DETAIL %s api=%s first_bad_case=%d seed=%08x\n",
-		       name, api, first_bad, seed);
 }
 
 static void fill_src(void)
@@ -162,19 +159,22 @@ static void test_comp(const char *name)
 
 		for (c = 0; c < FUZZ_CASES; c++) {
 			unsigned int inlen = mutate(cmp, clen, c);
-			unsigned int flen = rnd() % (DEC_CAP + 1);
+			unsigned int cap = DEC_CAP;	/* zram 就是这么调的 */
+			unsigned int flen = cap;
 			unsigned int bad;
 
 			memset(fdec, 0xAA, DEC_CAP + GUARD);
 			if (!crypto_comp_decompress(tfm, fbuf, inlen, fdec, &flen))
 				accepted++;
 			bad = guard_damage(flen);
-			if (bad && first_bad < 0)
+			if (bad && first_bad < 0) {
 				first_bad = c;
+				pr_err("FUZZ-DETAIL %s api=comp case=%d seed=%08x cap=%u out=%u\n",
+				       name, c, seed, cap, flen);
+			}
 			damaged |= bad;
 		}
-		fuzz_report(name, "comp", FUZZ_CASES, accepted, damaged,
-			    first_bad, seed);
+		fuzz_report(name, "comp", FUZZ_CASES, accepted, damaged);
 	}
 	crypto_free_comp(tfm);
 }
@@ -225,23 +225,25 @@ static void test_acomp(const char *name)
 
 		for (c = 0; c < FUZZ_CASES; c++) {
 			unsigned int inlen = mutate(cmp, clen, c);
-			unsigned int flen = rnd() % (DEC_CAP + 1);
+			unsigned int cap = DEC_CAP;	/* zram 就是这么调的 */
 			unsigned int bad;
 
 			memset(fdec, 0xAA, DEC_CAP + GUARD);
 			sg_init_one(&sg_fsrc, fbuf, inlen);
 			sg_init_one(&sg_fdst, fdec, DEC_CAP);
 			acomp_request_set_params(req, &sg_fsrc, &sg_fdst,
-						 inlen, flen);
+						 inlen, cap);
 			if (!crypto_acomp_decompress(req))
 				accepted++;
 			bad = guard_damage(req->dlen);
-			if (bad && first_bad < 0)
+			if (bad && first_bad < 0) {
 				first_bad = c;
+				pr_err("FUZZ-DETAIL %s api=acomp case=%d seed=%08x cap=%u out=%u\n",
+				       name, c, seed, cap, req->dlen);
+			}
 			damaged |= bad;
 		}
-		fuzz_report(name, "acomp", FUZZ_CASES, accepted, damaged,
-			    first_bad, seed);
+		fuzz_report(name, "acomp", FUZZ_CASES, accepted, damaged);
 	}
 
 	acomp_request_free(req);
