@@ -70,6 +70,22 @@
  * 调用这些指针的函数都标了 __nocfi：CONFIG_CFI_CLANG 在间接调用点做
  * 类型检查，不标会被 kCFI 拒绝。
  */
+/*
+ * 两代 zstd 内核接口：
+ *   6.1+   zstd_get_params() / zstd_cctx_workspace_bound() / zstd_init_cctx() ...
+ *   ≤5.15  只有原始库接口 ZSTD_getParams() / ZSTD_CCtxWorkspaceBound() /
+ *          ZSTD_initCCtx() / ZSTD_compressCCtx() ...
+ * 这里把旧接口适配成同一组名字，下面的代码不用分叉。
+ *
+ * Two generations of in-kernel zstd API: the zstd_* wrappers exist from 6.1,
+ * older kernels expose the raw ZSTD_* library API. Adapt the old one to the
+ * same names so the rest of the file stays identical.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+#define ZSTDN_NEW_ZSTD_API 1
+#endif
+
+#ifdef ZSTDN_NEW_ZSTD_API
 static typeof(&zstd_get_params) zr_zstd_get_params;
 static typeof(&zstd_cctx_workspace_bound) zr_zstd_cctx_workspace_bound;
 static typeof(&zstd_dctx_workspace_bound) zr_zstd_dctx_workspace_bound;
@@ -80,9 +96,23 @@ static typeof(&zstd_decompress_dctx) zr_zstd_decompress_dctx;
 static typeof(&zstd_is_error) zr_zstd_is_error;
 static typeof(&zstd_min_clevel) zr_zstd_min_clevel;
 static typeof(&zstd_max_clevel) zr_zstd_max_clevel;
+#else
+typedef ZSTD_CCtx zstd_cctx;
+typedef ZSTD_DCtx zstd_dctx;
+typedef ZSTD_parameters zstd_parameters;
+static typeof(&ZSTD_getParams) zr_zstd_get_params;
+static typeof(&ZSTD_CCtxWorkspaceBound) zr_zstd_cctx_workspace_bound;
+static typeof(&ZSTD_DCtxWorkspaceBound) zr_zstd_dctx_workspace_bound;
+static typeof(&ZSTD_initCCtx) zr_zstd_init_cctx;
+static typeof(&ZSTD_initDCtx) zr_zstd_init_dctx;
+static typeof(&ZSTD_compressCCtx) zr_zstd_compress_cctx;
+static typeof(&ZSTD_decompressDCtx) zr_zstd_decompress_dctx;
+static typeof(&ZSTD_maxCLevel) zr_zstd_max_clevel;
+#endif
 static typeof(&crypto_register_scomp) zr_register_scomp;
 static typeof(&crypto_unregister_scomp) zr_unregister_scomp;
 
+#ifdef ZSTDN_NEW_ZSTD_API
 #define zstd_get_params(...) zr_zstd_get_params(__VA_ARGS__)
 #define zstd_cctx_workspace_bound(...) zr_zstd_cctx_workspace_bound(__VA_ARGS__)
 #define zstd_dctx_workspace_bound(...) zr_zstd_dctx_workspace_bound(__VA_ARGS__)
@@ -93,6 +123,23 @@ static typeof(&crypto_unregister_scomp) zr_unregister_scomp;
 #define zstd_is_error(...) zr_zstd_is_error(__VA_ARGS__)
 #define zstd_min_clevel(...) zr_zstd_min_clevel(__VA_ARGS__)
 #define zstd_max_clevel(...) zr_zstd_max_clevel(__VA_ARGS__)
+#else
+#define zstd_get_params(level, src_size) \
+	zr_zstd_get_params((level), (src_size), 0)
+#define zstd_cctx_workspace_bound(params) \
+	zr_zstd_cctx_workspace_bound(*(params))
+#define zstd_dctx_workspace_bound() zr_zstd_dctx_workspace_bound()
+#define zstd_init_cctx(ws, size) zr_zstd_init_cctx((ws), (size))
+#define zstd_init_dctx(ws, size) zr_zstd_init_dctx((ws), (size))
+#define zstd_compress_cctx(cctx, dst, cap, src, len, params) \
+	zr_zstd_compress_cctx((cctx), (dst), (cap), (src), (len), *(params))
+#define zstd_decompress_dctx(dctx, dst, cap, src, len) \
+	zr_zstd_decompress_dctx((dctx), (dst), (cap), (src), (len))
+/* ZSTD_isError() 在旧头文件里是 static inline，不需要符号解析 */
+#define zstd_is_error(result) ZSTD_isError(result)
+#define zstd_min_clevel() 1
+#define zstd_max_clevel() zr_zstd_max_clevel()
+#endif
 #define crypto_register_scomp(a)   zr_register_scomp(a)
 #define crypto_unregister_scomp(a) zr_unregister_scomp(a)
 
@@ -165,7 +212,7 @@ static struct zstdn_ctx *zstdn_ctx_alloc(void)
 /*
  * 约定与内核其它 compressor 一致：*dlen 进来是目标缓冲容量，出去是实际长度。
  */
-static int __zstdn_compress(const u8 *src, unsigned int slen,
+static int __nocfi __zstdn_compress(const u8 *src, unsigned int slen,
 			    u8 *dst, unsigned int *dlen, void *ctx)
 {
 	struct zstdn_ctx *c = ctx;
@@ -188,7 +235,7 @@ static int __zstdn_compress(const u8 *src, unsigned int slen,
 	return 0;
 }
 
-static int __zstdn_decompress(const u8 *src, unsigned int slen,
+static int __nocfi __zstdn_decompress(const u8 *src, unsigned int slen,
 			      u8 *dst, unsigned int *dlen, void *ctx)
 {
 	struct zstdn_ctx *c = ctx;
@@ -319,6 +366,7 @@ ZSTDN_LEGACY_ALG(alg_zstdn_o, "zstdn_o");
 static int __init zstdn_mod_init(void)
 {
 	int ret;
+#ifdef ZSTDN_NEW_ZSTD_API
 	ZR_REQUIRE(zr_zstd_get_params, zstd_get_params);
 	ZR_REQUIRE(zr_zstd_cctx_workspace_bound, zstd_cctx_workspace_bound);
 	ZR_REQUIRE(zr_zstd_dctx_workspace_bound, zstd_dctx_workspace_bound);
@@ -329,6 +377,16 @@ static int __init zstdn_mod_init(void)
 	ZR_REQUIRE(zr_zstd_is_error, zstd_is_error);
 	ZR_REQUIRE(zr_zstd_min_clevel, zstd_min_clevel);
 	ZR_REQUIRE(zr_zstd_max_clevel, zstd_max_clevel);
+#else
+	ZR_REQUIRE(zr_zstd_get_params, ZSTD_getParams);
+	ZR_REQUIRE(zr_zstd_cctx_workspace_bound, ZSTD_CCtxWorkspaceBound);
+	ZR_REQUIRE(zr_zstd_dctx_workspace_bound, ZSTD_DCtxWorkspaceBound);
+	ZR_REQUIRE(zr_zstd_init_cctx, ZSTD_initCCtx);
+	ZR_REQUIRE(zr_zstd_init_dctx, ZSTD_initDCtx);
+	ZR_REQUIRE(zr_zstd_compress_cctx, ZSTD_compressCCtx);
+	ZR_REQUIRE(zr_zstd_decompress_dctx, ZSTD_decompressDCtx);
+	ZR_REQUIRE(zr_zstd_max_clevel, ZSTD_maxCLevel);
+#endif
 	ZR_REQUIRE(zr_register_scomp, crypto_register_scomp);
 	ZR_REQUIRE(zr_unregister_scomp, crypto_unregister_scomp);
 

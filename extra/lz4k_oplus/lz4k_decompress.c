@@ -256,6 +256,10 @@ int lz4k_decompress(
 	unsigned source_max,
 	unsigned dest_max)
 {
+	/* preventing compiler optimizations */
+	const BYTE *volatile source_end;
+	const BYTE *volatile dest_end;
+
 	/* 入口校验：华为原版 lz4k_decode.c:279-284 有这些检查，OPPO 变体
 	 * 全缺。source_max 太小时 source_end - TOKEN_BYTES_MAX 会下溢，
 	 * 让 while_lt_copy_x() 的循环条件假成立；NULL 则直接崩。 */
@@ -263,9 +267,8 @@ int lz4k_decompress(
 		     source_max <= 4 || dest_max == 0))
 		return -1;
 
-	/* preventing compiler optimizations */
-	const BYTE *volatile source_end = (const BYTE*)source + source_max;
-	const BYTE *volatile dest_end = (BYTE*)dest + dest_max;
+	source_end = (const BYTE*)source + source_max;
+	dest_end = (BYTE*)dest + dest_max;
 	if (unlikely((const BYTE*)source >= source_end ||
 		     (BYTE*)dest >= dest_end))
 		return -1;
