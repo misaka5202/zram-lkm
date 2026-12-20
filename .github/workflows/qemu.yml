@@ -636,14 +636,56 @@ jobs:
             --init qemu-out/init --mods "$MODS" \
             --out qemu-out/initramfs.cpio.gz
 
-      - name: Install QEMU
+      - name: Upload cross initramfs
         if: steps.download.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: qemu-cross-${{ matrix.kmi }}
+          path: qemu-out/initramfs.cpio.gz
+          if-no-files-found: warn
+
+  cross-boot:
+    name: Cross boot (${{ matrix.kmi }})
+    needs: [prepare, boot, cross]
+    if: always() && inputs.cross_from != '' && needs.boot.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Download target boot inputs
+        id: target
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: qemu-${{ matrix.kmi }}
+          path: qemu-out
+
+      - name: Download cross initramfs
+        id: cross
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: qemu-cross-${{ matrix.kmi }}
+          path: cross
+
+      - name: Skip when inputs are missing
+        if: steps.target.outcome != 'success' || steps.cross.outcome != 'success'
+        run: echo "::notice::${{ matrix.kmi }} 缺少跨 KMI 产物，跳过 / no cross artifact, skipping"
+
+      - name: Install QEMU
+        if: steps.target.outcome == 'success' && steps.cross.outcome == 'success'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm
 
       - name: Boot
-        if: steps.download.outcome == 'success'
+        if: steps.target.outcome == 'success' && steps.cross.outcome == 'success'
         run: |
           set -uo pipefail
+          INITRD=$(find cross -name initramfs.cpio.gz | head -1)
+          test -n "$INITRD"
+          cp "$INITRD" qemu-out/initramfs.cpio.gz
           timeout --signal=KILL 240 qemu-system-aarch64 \
             -M virt -cpu max -m 2048 -smp 2 -nographic -no-reboot \
             -kernel qemu-out/Image \
@@ -654,7 +696,7 @@ jobs:
           tail -n 120 qemu-cross-console.log
 
       - name: Report cross-KMI round-trip
-        if: steps.download.outcome == 'success'
+        if: steps.target.outcome == 'success' && steps.cross.outcome == 'success'
         run: |
           set -uo pipefail
           grep -a "FUNC " qemu-cross-console.log | tr -d '\r' | head -20 || true
