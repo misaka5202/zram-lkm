@@ -13,7 +13,6 @@
 #include <linux/hashtable.h>
 
 #include "842.h"
-#include "842_debugfs.h"
 
 #define SW842_HASHTABLE8_BITS	(10)
 #define SW842_HASHTABLE4_BITS	(11)
@@ -140,10 +139,6 @@ struct sw842_param {
 	struct sw842_hlist_node##b *_n = &(p)->node##b[(i)+(d)];	\
 	hash_del(&_n->node);						\
 	_n->data = (p)->data##b[d];					\
-	pr_debug("add hash index%x %x pos %x data %lx\n", b,		\
-		 (unsigned int)_n->index,				\
-		 (unsigned int)((p)->in - (p)->instart),		\
-		 (unsigned long)_n->data);				\
 	hash_add((p)->htable##b, &_n->node, _n->data);			\
 } while (0)
 
@@ -170,7 +165,6 @@ static int add_bits(struct sw842_param *p, u64 d, u8 n)
 	u64 o;
 	u8 *out = p->out;
 
-	pr_debug("add %u bits %lx\n", (unsigned char)n, (unsigned long)d);
 
 	if (n > 64)
 		return -EINVAL;
@@ -228,14 +222,12 @@ static int add_template(struct sw842_param *p, u8 c)
 	if (c >= OPS_MAX)
 		return -EINVAL;
 
-	pr_debug("template %x\n", t[4]);
 
 	ret = add_bits(p, t[4], OP_BITS);
 	if (ret)
 		return ret;
 
 	for (i = 0; i < 4; i++) {
-		pr_debug("op %x\n", t[i]);
 
 		switch (t[i] & OP_AMOUNT) {
 		case OP_AMOUNT_8:
@@ -296,9 +288,6 @@ static int add_template(struct sw842_param *p, u8 c)
 		return -EINVAL;
 	}
 
-	if (sw842_template_counts)
-		atomic_inc(&template_count[t[4]]);
-
 	return 0;
 }
 
@@ -317,9 +306,6 @@ static int add_repeat_template(struct sw842_param *p, u8 r)
 	ret = add_bits(p, r, REPEAT_BITS);
 	if (ret)
 		return ret;
-
-	if (sw842_template_counts)
-		atomic_inc(&template_repeat_count);
 
 	return 0;
 }
@@ -345,9 +331,6 @@ static int add_short_data_template(struct sw842_param *p, u8 b)
 			return ret;
 	}
 
-	if (sw842_template_counts)
-		atomic_inc(&template_short_data_count);
-
 	return 0;
 }
 
@@ -358,9 +341,6 @@ static int add_zeros_template(struct sw842_param *p)
 	if (ret)
 		return ret;
 
-	if (sw842_template_counts)
-		atomic_inc(&template_zeros_count);
-
 	return 0;
 }
 
@@ -370,9 +350,6 @@ static int add_end_template(struct sw842_param *p)
 
 	if (ret)
 		return ret;
-
-	if (sw842_template_counts)
-		atomic_inc(&template_end_count);
 
 	return 0;
 }

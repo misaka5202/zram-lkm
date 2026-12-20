@@ -11,7 +11,6 @@
 #define MODULE_NAME "842_decompress"
 
 #include "842.h"
-#include "842_debugfs.h"
 
 /* rolling fifo sizes */
 #define I2_FIFO_SIZE	(2 * (1 << I2_BITS))
@@ -70,7 +69,6 @@ static int __split_next_bits(struct sw842_param *p, u64 *d, u8 n, u8 s)
 	int ret;
 
 	if (n <= s) {
-		pr_debug("split_next_bits invalid n %u s %u\n", n, s);
 		return -EINVAL;
 	}
 
@@ -89,7 +87,6 @@ static int next_bits(struct sw842_param *p, u64 *d, u8 n)
 	u8 *in = p->in, b = p->bit, bits = b + n;
 
 	if (n > 64) {
-		pr_debug("next_bits invalid n %u\n", n);
 		return -EINVAL;
 	}
 
@@ -202,19 +199,12 @@ static int __do_index(struct sw842_param *p, u8 size, u8 bits, u64 fsize)
 	}
 
 	if (offset + size > total) {
-		pr_debug("index%x %lx points past end %lx\n", size,
-			 (unsigned long)offset, (unsigned long)total);
 		return -EINVAL;
 	}
 
 	if (size != 2 && size != 4 && size != 8)
 		WARN(1, "__do_index invalid size %x\n", size);
 	else
-		pr_debug("index%x to %lx off %lx adjoff %lx tot %lx data %lx\n",
-			 size, (unsigned long)index,
-			 (unsigned long)(index * size), (unsigned long)offset,
-			 (unsigned long)total,
-			 (unsigned long)beN_to_cpu(&p->ostart[offset], size));
 
 	memcpy(p->out, &p->ostart[offset], size);
 	p->out += size;
@@ -247,7 +237,6 @@ static int do_op(struct sw842_param *p, u8 o)
 	for (i = 0; i < 4; i++) {
 		u8 op = decomp_ops[o][i];
 
-		pr_debug("op is %x\n", op);
 
 		switch (op & OP_ACTION) {
 		case OP_ACTION_DATA:
@@ -266,9 +255,6 @@ static int do_op(struct sw842_param *p, u8 o)
 		if (ret)
 			return ret;
 	}
-
-	if (sw842_template_counts)
-		atomic_inc(&template_count[o]);
 
 	return 0;
 }
@@ -312,7 +298,6 @@ int sw842_decompress(const u8 *in, unsigned int ilen,
 		if (ret)
 			return ret;
 
-		pr_debug("template is %lx\n", (unsigned long)op);
 
 		switch (op) {
 		case OP_REPEAT:
@@ -343,9 +328,6 @@ int sw842_decompress(const u8 *in, unsigned int ilen,
 				p.olen -= 8;
 			}
 
-			if (sw842_template_counts)
-				atomic_inc(&template_repeat_count);
-
 			break;
 		case OP_ZEROS:
 			if (8 > p.olen)
@@ -354,9 +336,6 @@ int sw842_decompress(const u8 *in, unsigned int ilen,
 			memset(p.out, 0, 8);
 			p.out += 8;
 			p.olen -= 8;
-
-			if (sw842_template_counts)
-				atomic_inc(&template_zeros_count);
 
 			break;
 		case OP_SHORT_DATA:
@@ -380,14 +359,8 @@ int sw842_decompress(const u8 *in, unsigned int ilen,
 				p.olen--;
 			}
 
-			if (sw842_template_counts)
-				atomic_inc(&template_short_data_count);
-
 			break;
 		case OP_END:
-			if (sw842_template_counts)
-				atomic_inc(&template_end_count);
-
 			break;
 		default: /* use template */
 			ret = do_op(&p, op);
@@ -409,7 +382,6 @@ int sw842_decompress(const u8 *in, unsigned int ilen,
 	 * Validate CRC saved in compressed data.
 	 */
 	if (crc != (u64)crc32_be(0, out, total - p.olen)) {
-		pr_debug("CRC mismatch for decompression\n");
 		return -EINVAL;
 	}
 
