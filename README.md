@@ -1,13 +1,13 @@
 # ZRAM LKM
 
+**English** | [简体中文](README.zh-CN.md)
+
 > **Extra ZRAM compressors for a stock Android GKI kernel, as loadable modules**
 > — lz4k, lz4kd, lz4k_oplus, lz4hc, 842 and zstdn, plus `zram_list` so
 > module-provided algorithms appear in `comp_algorithm`. Built per KMI and
 > selected at boot by `uname -r`: no kernel rebuild, no boot image flashing.
 
 > [![Build](https://github.com/misaka5202/zram-lkm/actions/workflows/build.yml/badge.svg)](https://github.com/misaka5202/zram-lkm/actions/workflows/build.yml)
-
-> **English** | [简体中文](README.zh-CN.md)
 
 ---
 

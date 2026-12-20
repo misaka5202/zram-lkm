@@ -1,13 +1,13 @@
 # ZRAM LKM
 
+[English](README.md) | **简体中文**
+
 > **在原始 Android GKI 内核上，用可加载模块补回 ZRAM 压缩算法** —— lz4k、
 > lz4kd、lz4k_oplus、lz4hc、842、zstdn，外加 `zram_list` 让模块提供的算法
 > 出现在 `comp_algorithm` 里。按 KMI 分别构建，开机按 `uname -r` 选择：
 > 不重编内核、不刷 boot。
 
 > [![Build](https://github.com/misaka5202/zram-lkm/actions/workflows/build.yml/badge.svg)](https://github.com/misaka5202/zram-lkm/actions/workflows/build.yml)
-
-> **简体中文** | [English](README.md)
 
 ---
 
