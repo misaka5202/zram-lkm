@@ -659,6 +659,14 @@ static __nocfi int zl_install(void)
 
 	zl_saved = raw;		/* 原指令，不是重定位后的那份 */
 	zl_hooked = true;
+	/*
+	 * 钩子生效后拒绝卸载：内核文本里留着指向本模块的跳转，
+	 * delete_module 一旦成功就是 use-after-free（0 参 exit 无法阻止）。
+	 * 持有一个永不释放的引用，delete_module 只会得到 -EBUSY。
+	 * Once hooked, the kernel text points into this module; refuse to
+	 * unload by holding a reference that is never dropped.
+	 */
+	try_module_get(THIS_MODULE);
 	pr_info(ZL_NAME ": hooked zcomp_available_show at %px -> %px\n",
 		(void *)zl_target, zl_tramp);
 	return 0;

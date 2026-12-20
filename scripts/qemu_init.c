@@ -501,15 +501,31 @@ static int str_eq(const char *a, const char *b)
 	return *a == *b;
 }
 
-static int unload_all(int count)
+/*
+ * zram 和 zram_list 在钩子生效后不可卸载（zram_list 持有一个不释放的模块
+ * 引用），所以循环重载只针对压缩算法模块和 probe。zram_list 留在内存里，
+ * 它的 trampoline 也一直有效。
+ */
+static int reloadable(const char *name)
+{
+	return str_eq(name, "compress_probe") || str_eq(name, "lz4k") ||
+	       str_eq(name, "lz4kd") || str_eq(name, "lz4k_oplus") ||
+	       str_eq(name, "lz4hc") || str_eq(name, "842") ||
+	       str_eq(name, "zstdn");
+}
+
+static int unload_reloadable(int count, int *unloaded)
 {
 	char name[NAME_MAX];
 	int i, failed = 0;
 
+	*unloaded = 0;
 	for (i = count - 1; i >= 0; i--) {
 		long rc;
 
 		module_name(loaded_names[i], name);
+		if (!reloadable(name))
+			continue;
 		rc = delete_module(name, 0);
 		if (rc)
 			rc = delete_module(name, 01000);	/* O_TRUNC */
@@ -517,32 +533,33 @@ static int unload_all(int count)
 		putn(rc); puts_("\n");
 		if (rc)
 			failed++;
+		else
+			(*unloaded)++;
 	}
 	return failed;
 }
 
-static void reload_all(int count)
+static int reload_reloadable(int count, int *reloaded)
 {
-	char list[1024];
-	int i, reloaded = 0, failed = 0;
+	char name[NAME_MAX];
+	int i, failed = 0;
 
-	for (i = 0; i < count - 1; i++) {
-		long rc = load_one(loaded_names[i]);
+	*reloaded = 0;
+	for (i = 0; i < count; i++) {
+		long rc;
 
+		module_name(loaded_names[i], name);
+		if (!reloadable(name))
+			continue;
+		rc = load_one(loaded_names[i]);
 		puts_("RELOAD "); puts_(loaded_names[i]); puts_(" rc=");
 		putn(rc); puts_("\n");
 		if (rc)
 			failed++;
 		else
-			reloaded++;
+			(*reloaded)++;
 	}
-	puts_("RELOAD-SUMMARY reloaded="); putn(reloaded);
-	puts_(" failed="); putn(failed); puts_("\n");
-
-	if (read_file("/sys/block/zram0/comp_algorithm", list,
-		      sizeof(list)) > 0) {
-		puts_("ZRAM-RELOAD-LIST "); puts_(list); puts_("\n");
-	}
+	return failed;
 }
 
 /*
@@ -582,12 +599,14 @@ static void race_test(void)
 		return;
 	}
 
-	for (i = 0; i < 3; i++) {
+	/*
+	 * 有读者正在执行 zl_show 时，卸载必须被模块引用拒绝（-EBUSY）。
+	 * 成功卸载就是 use-after-free，前面的 panic 已经证明过。
+	 */
+	{
 		long u = delete_module("zram_list", 0);
-		long r = load_one(loaded_names[idx]);
 
-		puts_("RACE unload="); putn(u);
-		puts_(" reload="); putn(r); puts_("\n");
+		puts_("RACE unload="); putn(u); puts_(" expected=-16\n");
 	}
 	sc5(SYS_KILL, pid, 9, 0, 0, 0);
 	sc5(SYS_WAIT4, pid, 0, 0, 0, 0);
@@ -656,55 +675,50 @@ void _start(void)
 		for (i = 0; i < count; i++)
 			copy_str(loaded_names[i], names[i]);
 
+		/* 第一轮：全部加载，跑功能测试 */
+		for (i = 0; i < count; i++) {
+			long rc = load_one(loaded_names[i]);
+
+			/*
+			 * 以换行开头：模块 init 的内核日志可能正好落在上一行
+			 * 末尾，否则 RESULT 行会被插断。
+			 * Start on a fresh line so kernel log output cannot
+			 * split the RESULT line.
+			 */
+			puts_("\nRESULT ");
+			puts_(loaded_names[i]);
+			puts_(" rc=");
+			putn(rc);
+			puts_(rc == 0 ? " ok\n" : " fail\n");
+		}
+		zram_tests();
+		race_test();
+		fault_test();
+
 		/*
-		 * 三轮完整加载→测试→卸载：第二轮起 probe 会重跑压缩往返、
+		 * 三轮“卸载→重载”算法模块 + probe：probe 每轮重跑压缩往返、
 		 * fuzz 和并发压力，重复注册/泄漏/状态残留都在这里暴露。
+		 * zram/zram_list 在钩子生效后不可卸载，它们的退出安全性由
+		 * RACE（必须 -EBUSY）覆盖。
 		 */
 		for (cycle = 1; cycle <= 3; cycle++) {
-			int loaded = 0, failed = 0, unload_failed;
+			int unloaded = 0, reloaded = 0;
+			int uf = unload_reloadable(count, &unloaded);
+			int rf = reload_reloadable(count, &reloaded);
 
-			for (i = 0; i < count; i++) {
-				long rc = load_one(loaded_names[i]);
-
-				if (cycle == 1) {
-					/*
-					 * 以换行开头：模块 init 的内核日志可能正好
-					 * 落在上一行末尾，否则 RESULT 行会被插断。
-					 * Start on a fresh line so kernel log output
-					 * cannot split the RESULT line.
-					 */
-					puts_("\nRESULT ");
-					puts_(loaded_names[i]);
-					puts_(" rc=");
-					putn(rc);
-					puts_(rc == 0 ? " ok\n" : " fail\n");
-				} else {
-					puts_("CYCLE-LOAD ");
-					puts_(loaded_names[i]);
-					puts_(" rc=");
-					putn(rc);
-					puts_("\n");
-				}
-				if (rc)
-					failed++;
-				else
-					loaded++;
-			}
-
-			if (cycle == 1) {
-				zram_tests();
-				race_test();
-				fault_test();
-			}
-
-			unload_failed = unload_all(count);
 			puts_("CYCLE "); putn(cycle);
-			puts_(" loaded="); putn(loaded);
-			puts_(" load_failed="); putn(failed);
-			puts_(" unload_failed="); putn(unload_failed);
+			puts_(" unloaded="); putn(unloaded);
+			puts_(" reloaded="); putn(reloaded);
+			puts_(" unload_failed="); putn(uf);
+			puts_(" reload_failed="); putn(rf);
 			puts_("\n");
 		}
-		reload_all(count);
+
+		if (read_file("/sys/block/zram0/comp_algorithm", names[0],
+			      NAME_MAX) > 0) {
+			puts_("ZRAM-RELOAD-LIST "); puts_(names[0]);
+			puts_("\n");
+		}
 	}
 	puts_("QEMU_SMOKE_DONE\n");
 

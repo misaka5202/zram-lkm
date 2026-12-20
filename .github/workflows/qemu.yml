@@ -492,22 +492,19 @@ jobs:
           done
 
           for n in 1 2 3; do
-            if ! grep -aq "CYCLE $n .*load_failed=0 unload_failed=0" qemu-console.log; then
-              echo "::error::第 $n 轮加载/卸载失败 / cycle $n failed"
+            if ! grep -aqE "CYCLE $n .*unload_failed=0 reload_failed=0" qemu-console.log; then
+              echo "::error::第 $n 轮卸载/重载失败 / cycle $n failed"
               fail=1
             fi
           done
-          if grep -aq "CYCLE-LOAD .* rc=-" qemu-console.log; then
-            echo "::error::后续轮次有模块加载失败 / a later cycle failed to load a module"
-            fail=1
-          fi
 
-          if ! grep -aq "RACE unload=0 reload=0" qemu-console.log; then
-            echo "::error::竞态测试没有干净地卸载/重载 / race test did not unload/reload"
+          # 钩子生效时 zram_list 必须拒绝卸载（-EBUSY）；卸载成功就是 UAF。
+          if grep -aq "RACE unload=0" qemu-console.log; then
+            echo "::error::zram_list 在有读者时被卸载了（UAF）/ zram_list unloaded while hooked"
             fail=1
           fi
-          if grep -aq "RACE .*unload=-" qemu-console.log; then
-            echo "::error::竞态测试卸载失败 / race unload failed"
+          if ! grep -aq "RACE unload=-16" qemu-console.log; then
+            echo "::error::竞态测试没有给出 -EBUSY / expected -EBUSY from the race test"
             fail=1
           fi
 
@@ -527,14 +524,6 @@ jobs:
           grep -aE '^(UNLOAD|RELOAD|RELOAD-SUMMARY)' qemu-console.log | tr -d '\r' | head -40 || true
           if grep -qE '^(UNLOAD|RELOAD) .* rc=-' qemu-console.log; then
             echo "::error::卸载或重载失败 / unload or reload failed"
-            fail=1
-          fi
-          summary=$(grep -a 'RELOAD-SUMMARY' qemu-console.log | tr -d '\r' | head -1 || true)
-          if [ -z "$summary" ]; then
-            echo "::error::没有 RELOAD-SUMMARY / no RELOAD-SUMMARY"
-            fail=1
-          elif ! echo "$summary" | grep -q 'failed=0'; then
-            echo "::error::重载有失败 / reload failures: $summary"
             fail=1
           fi
           list=$(grep -a 'ZRAM-RELOAD-LIST' qemu-console.log | tr -d '\r' | head -1 || true)
