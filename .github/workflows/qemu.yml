@@ -206,6 +206,13 @@ jobs:
   run:
     name: QEMU (${{ matrix.kmi }})
     needs: [prepare, boot]
+    # boot 是一个矩阵 job：任何一条腿失败，整个 needs 都是 failure，
+    # 默认会把所有 QEMU 任务都跳过。always() 让成功的 KMI 仍然启动；
+    # 构建失败的 KMI 在下载产物那一步优雅跳过（失败已由 boot job 记录）。
+    # boot is one matrix job, so a single failed leg marks needs as failed
+    # and would skip every QEMU run. always() keeps the successful KMIs
+    # running; a KMI whose build failed skips at the artifact download.
+    if: always() && needs.boot.result != 'cancelled'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -214,15 +221,24 @@ jobs:
 
     steps:
       - name: Download boot inputs
+        id: download
+        continue-on-error: true
         uses: actions/download-artifact@v8
         with:
           name: qemu-${{ matrix.kmi }}
           path: qemu-out
 
+      - name: Skip when the build failed
+        if: steps.download.outcome != 'success'
+        run: |
+          echo "::notice::${{ matrix.kmi }} 构建失败，没有可启动的产物 / build failed, nothing to boot"
+
       - name: Install QEMU
+        if: steps.download.outcome == 'success'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm
 
       - name: Boot
+        if: steps.download.outcome == 'success'
         run: |
           set -uo pipefail
           timeout --signal=KILL 240 qemu-system-aarch64 \
@@ -235,6 +251,7 @@ jobs:
           tail -n 120 qemu-console.log
 
       - name: Check module load results
+        if: steps.download.outcome == 'success'
         run: |
           set -uo pipefail
           fail=0
