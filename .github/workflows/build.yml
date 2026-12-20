@@ -7,8 +7,7 @@ name: build
 #   lz4k-<kmi>.ko       Huawei LZ4K
 #   lz4kd-<kmi>.ko      Huawei LZ4K delta 变体
 #   lz4k_oplus-<kmi>.ko OPPO 变体
-#   zram-lkm-<ver>-<kmi>-arm64.zip  单 KMI 模块包
-#   zram-lkm-<ver>-arm64.zip        全 KMI 合并包，开机按 uname -r 自动选
+#   zram-lkm-<ver>-arm64.zip        全 KMI 合并包，开机按 uname -r 自动选（唯一模块包）
 #   source-<ver>.tar.gz             源码快照（GPL-2.0 要求）
 #
 # <ver> 取自 module/module.prop 的 version=（例如 v0.1.4）。原先不带版本号，
@@ -248,29 +247,6 @@ jobs:
 
           # zip -1：.ko 是 ELF，-9 只能多压 9% 却慢十几倍。
           ( cd "$STAGE" && zip -qr1 "$GITHUB_WORKSPACE/dist/zram-lkm-$VER-arm64.zip" . )
-
-
-          # 按 KMI 拆分
-          for f in dist/*.ko; do
-            [ -f "$f" ] || continue
-            kmi=$(basename "$f" | sed -E 's/^(lz4k|lz4kd|lz4k_oplus|lz4hc|842|zstdn|zstdp)-(.*)\.ko$/\2/')
-            case "$kmi" in android*) ;; *) continue ;; esac
-            S="$RUNNER_TEMP/one-$kmi"
-            rm -rf "$S"; mkdir -p "$S/ko"
-            cp dist/*-"$kmi".ko "$S/ko/"
-            cp module/module.prop module/customize.sh module/post-fs-data.sh \
-               module/service.sh module/uninstall.sh module/action.sh \
-               module/i18n.sh "$S/"
-            cp scripts/zram-bench.sh "$S/"
-            # action.sh reads $MODDIR/ko/symcheck-<kmi>.txt, so the list has to
-            # land under ko/. Copied from $STAGE/ko (where the merged-package step
-            # put it), and only this KMI's own list: a single-KMI user only cares
-            # about the export differences of their own kernel.
-            cp "$STAGE/ko/symcheck-$kmi.txt" "$S/ko/" 2>/dev/null || true
-            chmod 755 "$S"/*.sh
-            sed -i 's/\r$//' "$S"/*.sh "$S/module.prop"
-            ( cd "$S" && zip -qr1 "$GITHUB_WORKSPACE/dist/zram-lkm-$VER-$kmi-arm64.zip" . )
-          done
 
           echo "=== 最终 dist ==="
           ls -lh dist/
