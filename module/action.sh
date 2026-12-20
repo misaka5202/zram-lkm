@@ -1,9 +1,9 @@
 #!/system/bin/sh
-# action.sh - KernelSU 模块页「操作」按钮
+# action.sh - KernelSU module page "Action" button
 #
-# 一句话回答两件事：算法装上了吗？列表里能看见吗？
+# Answers two questions at a glance: are the algorithms loaded, and are they visible in the list?
 #
-# 文案走 i18n.sh，语言按系统属性判定，默认英文。
+# User-facing strings come from i18n.sh; the language is picked from system properties, English by default.
 
 MODDIR=${0%/*}
 [ "$MODDIR" = "$0" ] && MODDIR=.
@@ -50,8 +50,9 @@ echo "$M_A_COMP"
 cat /sys/block/zram0/comp_algorithm 2>/dev/null || echo "$M_A_NO_ZRAM0"
 echo
 
-# zram_list 的结论只在 dmesg 里（符号没解析到 / 没找到近址页 / 首条指令搬不了）。
-# 这一行直接回答"为什么列表没变"；读不到 dmesg 就整段跳过。
+# zram_list's verdict only appears in dmesg (symbol not resolved / no near page found /
+# first instruction not relocatable). This line answers "why didn't the list change";
+# if dmesg is unreadable, the whole section is skipped.
 _dm=$(dmesg 2>/dev/null | grep -i 'zram_list' | tail -n 3)
 if [ -n "$_dm" ]; then
     echo "$M_A_HOOK"
@@ -67,15 +68,16 @@ echo "$M_A_HINT_ZRAMLIST"
 echo
 
 echo "$M_SEC_EXPORT"
-# 构建期把每个 .ko 的未定义符号导成 ko/symcheck-<kmi>.txt。
-# 这里拿清单查 /proc/kallsyms 的 __ksymtab_ 条目 —— 直接报出本内核缺哪些，
-# 不依赖能读 dmesg（有些厂商内核上读不到，用户只看到笼统的 unknown symbol）。
+# At build time each .ko's undefined symbols are exported to ko/symcheck-<kmi>.txt.
+# Here that list is checked against the __ksymtab_ entries in /proc/kallsyms -- reporting
+# exactly what this kernel lacks, without relying on dmesg (unreadable on some vendor
+# kernels, where the user only sees a vague "unknown symbol").
 _krel=$(uname -r)
 _kandroid=$(echo "$_krel" | grep -oE 'android[0-9]+' | head -1)
 _kmajor=$(echo "$_krel" | grep -oE '^[0-9]+[.][0-9]+' | head -1)
 _kmi=""
 [ -n "$_kandroid" ] && [ -n "$_kmajor" ] && _kmi="${_kandroid}-${_kmajor}"
-# 兜底：post-fs-data.sh 开机时已把推导结果写进日志
+# Fallback: post-fs-data.sh already wrote the derived result to the log at boot
 if [ -z "$_kmi" ] && [ -f "$LOG" ]; then
     _kmi=$(grep -a 'kmi:' "$LOG" 2>/dev/null | tail -1 | sed 's/.*kmi:[[:space:]]*//' | tr -d ' \r')
     case "$_kmi" in android*) ;; *) _kmi="" ;; esac
@@ -86,14 +88,16 @@ if [ -z "$_kmi" ]; then
 elif [ ! -f "$_sf" ]; then
     echo "  [--]   $(printf "$M_EXPORT_NOFILE" "$_kmi")"
 else
-    # /proc/kallsyms 只读一次：先抽一份导出符号名单（__ksymtab_ 后面的名字），
-    # 再用 awk 单趟比对。逐符号 grep 在二十多万行的 kallsyms 上会卡死。
+    # Read /proc/kallsyms once: extract the exported symbol names (what follows
+    # __ksymtab_), then compare in a single awk pass. Grepping per symbol would hang
+    # on a 200k+ line kallsyms.
     _have=$(mktemp)
     grep -a '__ksymtab_' /proc/kallsyms 2>/dev/null \
         | sed 's/.*__ksymtab_//' | sort -u > "$_have"
 
-    # 清单格式：每行一个符号；"# <模块名>" 是分组标记，不参与比对。
-    # 计数和显示必须用同一个条件，否则会出现「报 0 个缺失却列出好几条」。
+    # List format: one symbol per line; "# <module>" is a group marker and is not compared.
+    # Counting and printing must use the same condition, or you get "0 missing" next to
+    # several listed entries.
     _miss=$(awk '
         FNR == NR { have[$1] = 1; next }
         /^#/ { next }

@@ -1,11 +1,11 @@
 #!/system/bin/sh
-# service.sh - late_start 阶段补一次状态快照
+# service.sh - take one more status snapshot in the late_start phase
 #
-# 加载已经在 post-fs-data.sh 做完了；这里非阻塞地再记一笔，用来排查
-# 「insmod 成功但算法没出现在列表里」这类问题。
+# Loading already happened in post-fs-data.sh; this non-blocking extra record helps
+# diagnose things like "insmod succeeded but the algorithm doesn't show in the list".
 
 MODDIR=${0%/*}
-# 与 post-fs-data.sh 一致：日志在模块目录（root-only），不放 /data/local/tmp
+# Same as post-fs-data.sh: the log lives in the module directory (root-only), not /data/local/tmp
 LOG="$MODDIR/zram_lkm.log"
 
 sleep 20

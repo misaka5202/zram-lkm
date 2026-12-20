@@ -1,24 +1,24 @@
 #!/system/bin/sh
-# i18n.sh - 模块文案的语言目录
+# i18n.sh - message catalog for the module
 #
-# 由 customize.sh / action.sh / service.sh / post-fs-data.sh / uninstall.sh source。
+# Sourced by customize.sh / action.sh / service.sh / post-fs-data.sh / uninstall.sh.
 #
-# 设计约束（重要）：**机器可读的部分一律不翻译**。
-#   [OK] / [FAIL] / [SKIP] / [--]         标记
-#   算法名、KMI 标签、内核版本串、路径     数据
-# 只翻译这些标记后面的人读描述。这样用户贴出来的日志
-# 既能被人读懂，也能被 grep 正确解析。
+# Design constraint (important): **machine-readable parts are never translated**.
+#   [OK] / [FAIL] / [SKIP] / [--]         markers
+#   algorithm names, KMI tags, kernel version strings, paths     data
+# Only the human-readable description after these markers is translated, so logs
+# users paste stay both readable and correctly parseable by grep.
 #
-# 语言判定顺序：
+# Language detection order:
 #   persist.sys.locale  →  ro.product.locale  →  ro.product.locale.language
-# 取不到就用英文（国际用户优先，而不是默认中文）。
+# English when none is available (international users first, rather than Chinese by default).
 #
-# 只在 [5.10, 6.19) 的内核上会被用到；其他情况调用方自己决定是否 source。
+# Only used on kernels in [5.10, 6.19); elsewhere the caller decides whether to source it.
 
 _i18n_locale() {
-    # 一次 getprop 全量 ≈100 ms，而单查一个属性要 ≈55 ms；post-fs-data 阶段
-    # property service 正忙，三个属性分开查就是 165 ms 的纯等待。取全量再
-    # 自己解析，省掉三分之二。
+    # A full getprop dump costs ~100 ms, while a single-property query costs ~55 ms;
+    # during post-fs-data the property service is busy, so three separate queries are
+    # 165 ms of pure waiting. Dump everything once and parse it here to save two thirds.
     local _dump _p _v
     _dump=$(getprop 2>/dev/null)
     for _p in persist.sys.locale ro.product.locale ro.product.locale.language; do
@@ -28,14 +28,14 @@ _i18n_locale() {
     echo en
 }
 
-# 允许 installer / 用户强制指定：ZRAM_LKM_LANG=zh
+# Allow the installer / user to force a language: ZRAM_LKM_LANG=zh
 if [ -n "$ZRAM_LKM_LANG" ]; then
     _RAW=$ZRAM_LKM_LANG
 else
     _RAW=$(_i18n_locale)
 fi
 
-# 只看语言部分，忽略地区：zh-CN / zh_CN / zh-Hans-CN / zh-rTW 都归到 zh
+# Look at the language part only, ignoring the region: zh-CN / zh_CN / zh-Hans-CN / zh-rTW all map to zh
 case "$_RAW" in
     zh*|*Hans*|*Hant*|*CN*|*TW*|*HK*) LANG_CODE=zh ;;
     ja*|*JP*)                         LANG_CODE=ja ;;
@@ -43,9 +43,10 @@ case "$_RAW" in
 esac
 
 # ---------------------------------------------------------------------------
-# 文案
+# Messages
 #
-# 变量名统一 M_ 前缀。英文是兜底，任何键在目标语言里缺失都回退英文。
+# All variables use the M_ prefix. English is the fallback: any key missing from
+# the target language falls back to English.
 # ---------------------------------------------------------------------------
 M_TITLE="ZRAM LKM"
 M_TAGLINE="ZRAM compression algorithm extension"
@@ -110,7 +111,7 @@ M_U_NOTE2="until the next reboot even after the .ko files are gone."
 M_U_NO_REBOOT="(no reboot performed)"
 
 # ---------------------------------------------------------------------------
-# 语言覆盖
+# Language overrides
 # ---------------------------------------------------------------------------
 case "$LANG_CODE" in
 zh)
@@ -210,7 +211,7 @@ M_A_HOOK="=== zram_list フック状態（dmesg）==="
     M_A_LOG="=== ログ（末尾 20 行）==="
     M_A_NO_LOG="(ログなし)"
 
-    # カーネルのエクスポート検査
+    # kernel export check
     M_SEC_EXPORT="カーネルのエクスポート検査"
     M_EXPORT_NONE="実行中の KMI を判別できないためスキップします"
     M_EXPORT_NOFILE="%s のシンボル一覧がない（nm なしでビルドした？）ためスキップします"
@@ -219,7 +220,7 @@ M_A_HOOK="=== zram_list フック状態（dmesg）==="
     M_EXPORT_MISS_HEAD="合計 %s 個のシンボルが不足しています。これはベンダーカーネルの"
     M_EXPORT_MISS_TAIL="エクスポート表の差異であり、パッケージの破損ではありません。issue にはこの部分をそのまま貼ってください。"
 
-    # post-fs-data.sh（ログ専用）
+    # post-fs-data.sh (log only)
     M_P_KMI_UNKNOWN="[SKIP] KMI を判別できません。推測はしません（別カーネル向けのモジュールを読み込むため）"
     M_P_SKIP_LOADED="[SKIP] %s (読み込み済み)"
     M_P_AUTOSWITCH="--- アルゴリズムを %s に切り替え ---"

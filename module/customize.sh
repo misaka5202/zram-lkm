@@ -1,17 +1,19 @@
-# customize.sh - 安装脚本（KernelSU 在解压 zip 后执行本文件）
+# customize.sh - installer (KernelSU runs this after unzipping the zip)
 #
-# 模块不含 system/ 覆盖：.ko 就放在模块自己的 ko/ 目录里，由启动脚本直接
-# insmod。KernelSU 的 system/ 需要额外装 metamodule（如 meta-overlayfs）才会
-# 挂载，把 .ko 放那里等于给用户加了一个隐形前提。
+# The module ships no system/ overlay: the .ko files live in the module's own ko/
+# directory and the boot scripts insmod them directly. KernelSU only mounts system/
+# when an extra metamodule (e.g. meta-overlayfs) is installed, so putting .ko files
+# there would silently add a prerequisite for the user.
 #
-# 也不调用 set_perm/set_perm_recursive —— 那是 Magisk 安装器时代的辅助函数，
-# 直接 chmod 在各家管理器下行为一致。
+# set_perm/set_perm_recursive are not used either -- those are Magisk installer-era
+# helpers; plain chmod behaves the same across managers.
 #
-# 文案走 i18n.sh，语言按系统属性判定，默认英文。
+# User-facing strings come from i18n.sh; the language is picked from system properties, English by default.
 
 SKIPUNZIP=0
 
-# 文案目录与本脚本同目录；取不到就退回英文硬编码（下面的兜底值）。
+# The message catalog sits next to this script; if it is unavailable, fall back to the
+# hardcoded English values below.
 ZR_I18N="${0%/*}/i18n.sh"
 [ -f "$ZR_I18N" ] || ZR_I18N="/data/adb/modules/zram_lkm/i18n.sh"
 if [ -f "$ZR_I18N" ]; then
