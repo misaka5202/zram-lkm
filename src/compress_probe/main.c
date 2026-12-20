@@ -88,24 +88,25 @@ static unsigned int mutate(const u8 *base, unsigned int blen, int id)
 	return len;
 }
 
-/* 返回写越界的字节数（0 = 干净） */
-static unsigned int guard_damage(unsigned int dlen)
+/* 返回 from 之后第一个被改写的字节偏移，0 = 干净 */
+static unsigned int first_damage(unsigned int from)
 {
-	unsigned int from = dlen < DEC_CAP ? dlen : DEC_CAP;
 	unsigned int i;
 
+	if (from > DEC_CAP)
+		from = DEC_CAP;
 	for (i = from; i < DEC_CAP + GUARD; i++)
 		if (fdec[i] != 0xAA)
-			return 1;
+			return i;
 	return 0;
 }
 
 static void fuzz_report(const char *name, const char *api, int cases,
-			int accepted, int damaged)
+			int accepted, int overruns, int damaged)
 {
-	pr_info("FUZZ %s api=%s cases=%d accepted=%d canary=%s%s\n",
-		name, api, cases, accepted, damaged ? "fail" : "ok",
-		damaged ? " (out-of-bounds write)" : "");
+	pr_info("FUZZ %s api=%s cases=%d accepted=%d overrun=%d canary=%s%s\n",
+		name, api, cases, accepted, overruns, damaged ? "fail" : "ok",
+		damaged ? " (wrote past the 4K buffer)" : "");
 }
 
 static void fill_src(void)
@@ -155,26 +156,29 @@ static void test_comp(const char *name)
 
 	if (!cret) {
 		u32 seed = rng_state;
-		int c, accepted = 0, damaged = 0, first_bad = -1;
+		int c, accepted = 0, overruns = 0, damaged = 0, first_bad = -1;
 
 		for (c = 0; c < FUZZ_CASES; c++) {
 			unsigned int inlen = mutate(cmp, clen, c);
 			unsigned int cap = DEC_CAP;	/* zram 就是这么调的 */
 			unsigned int flen = cap;
-			unsigned int bad;
+			unsigned int off;
 
 			memset(fdec, 0xAA, DEC_CAP + GUARD);
 			if (!crypto_comp_decompress(tfm, fbuf, inlen, fdec, &flen))
 				accepted++;
-			bad = guard_damage(flen);
-			if (bad && first_bad < 0) {
+			/* 超过逻辑输出但仍在 4K 缓冲内：zram 不用这些字节，只统计 */
+			if (first_damage(flen))
+				overruns++;
+			off = first_damage(DEC_CAP);
+			if (off && first_bad < 0) {
 				first_bad = c;
-				pr_err("FUZZ-DETAIL %s api=comp case=%d seed=%08x cap=%u out=%u\n",
-				       name, c, seed, cap, flen);
+				pr_err("FUZZ-DETAIL %s api=comp case=%d seed=%08x cap=%u out=%u off=%u\n",
+				       name, c, seed, cap, flen, off);
 			}
-			damaged |= bad;
+			damaged |= (off != 0);
 		}
-		fuzz_report(name, "comp", FUZZ_CASES, accepted, damaged);
+		fuzz_report(name, "comp", FUZZ_CASES, accepted, overruns, damaged);
 	}
 	crypto_free_comp(tfm);
 }
@@ -221,12 +225,12 @@ static void test_acomp(const char *name)
 
 	if (!cret) {
 		u32 seed = rng_state;
-		int c, accepted = 0, damaged = 0, first_bad = -1;
+		int c, accepted = 0, overruns = 0, damaged = 0, first_bad = -1;
 
 		for (c = 0; c < FUZZ_CASES; c++) {
 			unsigned int inlen = mutate(cmp, clen, c);
 			unsigned int cap = DEC_CAP;	/* zram 就是这么调的 */
-			unsigned int bad;
+			unsigned int off;
 
 			memset(fdec, 0xAA, DEC_CAP + GUARD);
 			sg_init_one(&sg_fsrc, fbuf, inlen);
@@ -235,15 +239,17 @@ static void test_acomp(const char *name)
 						 inlen, cap);
 			if (!crypto_acomp_decompress(req))
 				accepted++;
-			bad = guard_damage(req->dlen);
-			if (bad && first_bad < 0) {
+			if (first_damage(req->dlen))
+				overruns++;
+			off = first_damage(DEC_CAP);
+			if (off && first_bad < 0) {
 				first_bad = c;
-				pr_err("FUZZ-DETAIL %s api=acomp case=%d seed=%08x cap=%u out=%u\n",
-				       name, c, seed, cap, req->dlen);
+				pr_err("FUZZ-DETAIL %s api=acomp case=%d seed=%08x cap=%u out=%u off=%u\n",
+				       name, c, seed, cap, req->dlen, off);
 			}
-			damaged |= bad;
+			damaged |= (off != 0);
 		}
-		fuzz_report(name, "acomp", FUZZ_CASES, accepted, damaged);
+		fuzz_report(name, "acomp", FUZZ_CASES, accepted, overruns, damaged);
 	}
 
 	acomp_request_free(req);
