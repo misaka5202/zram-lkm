@@ -35,6 +35,9 @@ the `zram_list` unload use-after-free were all found and fixed here.
 
 - **One zip only.** Releases no longer ship per-KMI packages; the combined
   `zram-lkm-<version>-arm64.zip` picks the right build from `uname -r`.
+- **Install-time KMI pruning.** `customize.sh` keeps only the matching KMI's
+  `.ko` files (and its `symcheck` list) under `ko/`, so the installed module is
+  one KMI's size instead of seven.
 - Module script comments are English throughout.
 - 842's debug statistics and `pr_debug` traces are removed.
 

@@ -30,6 +30,8 @@ use-after-free 都是在这里发现并修掉的。
 
 - **只发一个 zip。** 不再提供按 KMI 拆分的包；合并包
   `zram-lkm-<版本>-arm64.zip` 按 `uname -r` 选。
+- **安装期按 KMI 分包。** `customize.sh` 只保留匹配 KMI 的 `.ko` 和
+  `symcheck` 清单，安装后的模块是一个 KMI 的体积，而不是七个。
 - 模块脚本注释全部改为英文。
 - 删除 842 的调试统计和 `pr_debug` 输出。
 
