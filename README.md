@@ -481,7 +481,9 @@ which is why this project stays in that row.
 `zram-lkm-arm64-<version>.zip` is the only package: it carries the build for
 all 7 KMIs (`android12-5.10`, `android13-5.10`, `android13-5.15`,
 `android14-5.15`, `android14-6.1`, `android15-6.6`, `android16-6.12`) and picks
-the right one at boot from `uname -r`. There is no per-KMI zip to choose from.
+the right one at boot from `uname -r`. There is no per-KMI zip to choose from:
+the installer keeps only the matching KMI's files under `ko/`, so the module
+stored on the device is the size of one KMI, not seven.
 
 **arm64 only.**
 

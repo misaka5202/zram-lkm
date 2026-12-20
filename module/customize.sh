@@ -64,6 +64,57 @@ case "$major" in
     *)    ui_print "! ${M_MAINLINE_UNSUPPORTED}${major:-$M_MAINLINE_UNKNOWN}" ;;
 esac
 
+# ---- keep only this device's KMI (install-time pruning, like nomount) ----
+#
+# The zip carries every KMI, but nothing on the device ever needs the other
+# six builds. Drop them here so the installed module under
+# /data/adb/modules/zram_lkm contains one set of .ko files, not 35.
+detect_kmi() {
+    local krel major android pick rel
+    krel=$(uname -r)
+    major=$(echo "$krel" | grep -oE '^[0-9]+[.][0-9]+')
+    android=$(echo "$krel" | grep -oE 'android[0-9]+' | head -1)
+
+    if [ -z "$android" ]; then
+        case "$major" in
+            5.10) android="android12 android13" ;;
+            5.15) android="android13 android14" ;;
+            6.1)  android="android14" ;;
+            6.6)  android="android15" ;;
+            6.12) android="android16" ;;
+            6.18) android="android17" ;;
+            *)    android="" ;;
+        esac
+        if [ "$(echo $android | wc -w)" -gt 1 ]; then
+            rel=$(getprop ro.build.version.release 2>/dev/null | grep -oE '^[0-9]+')
+            [ -z "$rel" ] && rel=$(getprop ro.build.version.sdk 2>/dev/null)
+            case "$rel" in
+                31|32|12) pick=android12 ;; 33|13) pick=android13 ;;
+                34|14) pick=android14 ;; 35|15) pick=android15 ;;
+                36|16) pick=android16 ;; 37|17) pick=android17 ;;
+                *) pick="" ;;
+            esac
+            for c in $android; do [ "$c" = "$pick" ] && { android="$pick"; break; }; done
+        fi
+        android=$(echo "$android" | cut -d" " -f1)
+    fi
+    [ -n "$android" ] && [ -n "$major" ] && echo "$android-$major"
+}
+
+KMI=$(detect_kmi)
+if [ -n "$KMI" ] && [ -n "$MODPATH" ] && [ -d "$MODPATH/ko" ]; then
+    ui_print "- KMI: $KMI"
+    for f in "$MODPATH"/ko/*; do
+        [ -f "$f" ] || continue
+        case "$(basename "$f")" in
+            *-"$KMI".ko|symcheck-"$KMI".txt) ;;
+            *) rm -f "$f" ;;
+        esac
+    done
+else
+    ui_print "- KMI not detected; keeping every build"
+fi
+
 ui_print "- $M_ALGOS"
 ui_print "- $M_EXTRA"
 ui_print " "

@@ -440,7 +440,8 @@ grep -E 'orig_data_size|compr_data_size' /sys/block/zram0/mm_stat
 `zram-lkm-arm64-<版本>.zip` 是唯一的模块包：里面带全部 7 个 KMI
 （`android12-5.10`、`android13-5.10`、`android13-5.15`、`android14-5.15`、
 `android14-6.1`、`android15-6.6`、`android16-6.12`）的构建产物，开机时按
-`uname -r` 自动选。不再提供按 KMI 拆分的 zip。
+`uname -r` 自动选。不再提供按 KMI 拆分的 zip：安装器只保留匹配 KMI 的
+`ko/` 文件，落到设备上的模块只占一个 KMI 的体积，而不是七个。
 
 **仅 arm64。**
 
