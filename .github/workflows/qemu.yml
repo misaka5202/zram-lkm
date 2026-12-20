@@ -431,6 +431,52 @@ jobs:
           done
           exit $fail
 
+      - name: Check decompressor fuzz
+        if: steps.download.outcome == 'success'
+        run: |
+          set -uo pipefail
+          fail=0
+          for a in lz4k lz4kd lz4k_oplus lz4hc 842 zstdn zstdn_o; do
+            lines=$(grep -a "FUZZ $a " qemu-console.log | tr -d '\r' || true)
+            if [ -z "$lines" ]; then
+              echo "::error::$a: 没有 FUZZ 行 / no FUZZ line"
+              fail=1
+              continue
+            fi
+            echo "$lines"
+            # 畸形输入被接受不算错，写到缓冲区外才算
+            if echo "$lines" | grep -q "canary=fail"; then
+              echo "::error::$a: 解压越界写 / decompressor wrote past its buffer"
+              fail=1
+            fi
+          done
+          exit $fail
+
+      - name: Check unload and reload
+        if: steps.download.outcome == 'success'
+        run: |
+          set -uo pipefail
+          fail=0
+          grep -aE '^(UNLOAD|RELOAD|RELOAD-SUMMARY)' qemu-console.log | tr -d '\r' | head -40 || true
+          if grep -qE '^(UNLOAD|RELOAD) .* rc=-' qemu-console.log; then
+            echo "::error::卸载或重载失败 / unload or reload failed"
+            fail=1
+          fi
+          summary=$(grep -a 'RELOAD-SUMMARY' qemu-console.log | tr -d '\r' | head -1 || true)
+          if [ -z "$summary" ]; then
+            echo "::error::没有 RELOAD-SUMMARY / no RELOAD-SUMMARY"
+            fail=1
+          elif ! echo "$summary" | grep -q 'failed=0'; then
+            echo "::error::重载有失败 / reload failures: $summary"
+            fail=1
+          fi
+          list=$(grep -a 'ZRAM-RELOAD-LIST' qemu-console.log | tr -d '\r' | head -1 || true)
+          if [ -n "$list" ] && ! echo "$list" | grep -qw lz4k; then
+            echo "::error::重载后 comp_algorithm 缺少 lz4k / lz4k missing after reload"
+            fail=1
+          fi
+          exit $fail
+
       - name: Upload console log
         if: always()
         uses: actions/upload-artifact@v7

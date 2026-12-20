@@ -15,6 +15,7 @@ typedef long s64;
 
 #define SYS_MKNODAT 33
 #define SYS_MOUNT 40
+#define SYS_DELETE_MODULE 106
 #define SYS_OPENAT 56
 #define SYS_CLOSE 57
 #define SYS_GETDENTS64 61
@@ -37,6 +38,7 @@ typedef long s64;
 #define MODBUF_SIZE (4UL * 1024 * 1024)
 
 static unsigned char modbuf[MODBUF_SIZE];
+static char loaded_names[MAX_MODULES][NAME_MAX];
 
 /* The compiler may emit calls to these even in freestanding code. */
 void *memset(void *d, int c, unsigned long n)
@@ -446,6 +448,87 @@ static void zram_tests(void)
 	write_file("/sys/block/zram0/reset", "1");
 }
 
+/* --------------------------------------------------------- 卸载/重载测试 ---
+ * 模块 exit 路径在只做加载的测试里永远跑不到：hook 摘不干净、trampoline
+ * 泄漏、重复注册在第二次加载时才炸。这里按逆序卸载再正序重载，probe 自己
+ * 不重载（它会重跑整套测试）。
+ */
+
+static void copy_str(char *dst, const char *src)
+{
+	int i = 0;
+
+	while (i < NAME_MAX - 1 && (dst[i] = src[i]))
+		i++;
+	dst[i] = 0;
+}
+
+/* "10-lz4k-android12-5.10.ko" -> "lz4k"；"30-zram.ko" -> "zram" */
+static void module_name(const char *file, char *out)
+{
+	const char *p = file;
+	int i = 0;
+
+	while (*p && *p != '-')
+		p++;
+	if (*p)
+		p++;
+	while (*p && i < NAME_MAX - 1) {
+		if (p[0] == '.' && p[1] == 'k' && p[2] == 'o')
+			break;
+		if (p[0] == '-' && p[1] == 'a' && p[2] == 'n' && p[3] == 'd')
+			break;
+		out[i++] = *p++;
+	}
+	out[i] = 0;
+}
+
+static long delete_module(const char *name, unsigned int flags)
+{
+	return sc5(SYS_DELETE_MODULE, (long)name, flags, 0, 0, 0);
+}
+
+static void reload_tests(int count)
+{
+	char name[NAME_MAX];
+	char list[1024];
+	int i, unloaded = 0, reloaded = 0, failed = 0;
+
+	for (i = count - 1; i >= 0; i--) {
+		long rc;
+
+		module_name(loaded_names[i], name);
+		rc = delete_module(name, 0);
+		if (rc)
+			rc = delete_module(name, 01000);	/* O_TRUNC */
+		puts_("UNLOAD "); puts_(name); puts_(" rc=");
+		putn(rc); puts_("\n");
+		if (rc)
+			failed++;
+		else
+			unloaded++;
+	}
+
+	for (i = 0; i < count - 1; i++) {
+		long rc = load_one(loaded_names[i]);
+
+		puts_("RELOAD "); puts_(loaded_names[i]); puts_(" rc=");
+		putn(rc); puts_("\n");
+		if (rc)
+			failed++;
+		else
+			reloaded++;
+	}
+	puts_("RELOAD-SUMMARY unloaded="); putn(unloaded);
+	puts_(" reloaded="); putn(reloaded);
+	puts_(" failed="); putn(failed); puts_("\n");
+
+	if (read_file("/sys/block/zram0/comp_algorithm", list,
+		      sizeof(list)) > 0) {
+		puts_("ZRAM-RELOAD-LIST "); puts_(list); puts_("\n");
+	}
+}
+
 void _start(void)
 {
 	char names[MAX_MODULES][NAME_MAX];
@@ -463,7 +546,10 @@ void _start(void)
 	} else {
 		sort_names(names, count);
 		for (i = 0; i < count; i++) {
-			long rc = load_one(names[i]);
+			long rc;
+
+			copy_str(loaded_names[i], names[i]);
+			rc = load_one(names[i]);
 
 			/*
 			 * 以换行开头：模块 init 的内核日志可能正好落在上一行末尾，
@@ -479,6 +565,7 @@ void _start(void)
 		}
 	}
 	zram_tests();
+	reload_tests(count);
 	puts_("QEMU_SMOKE_DONE\n");
 
 	sc5(SYS_REBOOT, 0xfee1dead, 672274793, 0x4321fedc, 0, 0);

@@ -37,6 +37,8 @@
 #define SRC_LEN	4096
 #define CMP_CAP	(SRC_LEN * 2)
 #define DEC_CAP	SRC_LEN
+#define GUARD	64
+#define FUZZ_CASES 64
 
 static const char *const targets[] = {
 	"lz4k", "lz4kd", "lz4k_oplus", "lz4hc", "842", "zstdn", "zstdn_o",
@@ -45,6 +47,69 @@ static const char *const targets[] = {
 static u8 *src;
 static u8 *cmp;
 static u8 *dec;
+static u8 *fbuf;	/* 变异后的输入，CMP_CAP + GUARD */
+static u8 *fdec;	/* 解压输出，DEC_CAP + GUARD，整块预填 0xAA */
+static u32 rng_state = 0x5a17c0de;
+
+static u32 rnd(void)
+{
+	rng_state ^= rng_state << 13;
+	rng_state ^= rng_state >> 17;
+	rng_state ^= rng_state << 5;
+	return rng_state;
+}
+
+static unsigned int mutate(const u8 *base, unsigned int blen, int id)
+{
+	unsigned int len, i, n;
+
+	memcpy(fbuf, base, blen);
+	switch (id % 4) {
+	case 0:	/* 截断 */
+		len = rnd() % (blen + 1);
+		break;
+	case 1:	/* 翻转若干字节 */
+		len = blen;
+		n = 1 + rnd() % 4;
+		for (i = 0; i < n && len; i++)
+			fbuf[rnd() % len] ^= (u8)(1 + rnd() % 255);
+		break;
+	case 2:	/* 纯随机 */
+		len = rnd() % (blen + GUARD);
+		for (i = 0; i < len; i++)
+			fbuf[i] = (u8)rnd();
+		break;
+	default:	/* 合法流 + 垃圾尾巴 */
+		len = blen + rnd() % GUARD;
+		for (i = blen; i < len; i++)
+			fbuf[i] = (u8)rnd();
+		break;
+	}
+	return len;
+}
+
+/* 返回写越界的字节数（0 = 干净） */
+static unsigned int guard_damage(unsigned int dlen)
+{
+	unsigned int from = dlen < DEC_CAP ? dlen : DEC_CAP;
+	unsigned int i;
+
+	for (i = from; i < DEC_CAP + GUARD; i++)
+		if (fdec[i] != 0xAA)
+			return 1;
+	return 0;
+}
+
+static void fuzz_report(const char *name, const char *api, int cases,
+			int accepted, int damaged, int first_bad, u32 seed)
+{
+	pr_info("FUZZ %s api=%s cases=%d accepted=%d canary=%s%s\n",
+		name, api, cases, accepted, damaged ? "fail" : "ok",
+		damaged ? " (out-of-bounds write)" : "");
+	if (damaged)
+		pr_err("FUZZ-DETAIL %s api=%s first_bad_case=%d seed=%08x\n",
+		       name, api, first_bad, seed);
+}
 
 static void fill_src(void)
 {
@@ -90,6 +155,27 @@ static void test_comp(const char *name)
 	report(name, "comp", 1, cret == 0, dret == 0, clen,
 	       dret == 0 && dlen == SRC_LEN && !memcmp(src, dec, SRC_LEN),
 	       cret, dret);
+
+	if (!cret) {
+		u32 seed = rng_state;
+		int c, accepted = 0, damaged = 0, first_bad = -1;
+
+		for (c = 0; c < FUZZ_CASES; c++) {
+			unsigned int inlen = mutate(cmp, clen, c);
+			unsigned int flen = rnd() % (DEC_CAP + 1);
+			unsigned int bad;
+
+			memset(fdec, 0xAA, DEC_CAP + GUARD);
+			if (!crypto_comp_decompress(tfm, fbuf, inlen, fdec, &flen))
+				accepted++;
+			bad = guard_damage(flen);
+			if (bad && first_bad < 0)
+				first_bad = c;
+			damaged |= bad;
+		}
+		fuzz_report(name, "comp", FUZZ_CASES, accepted, damaged,
+			    first_bad, seed);
+	}
 	crypto_free_comp(tfm);
 }
 
@@ -97,7 +183,7 @@ static void test_acomp(const char *name)
 {
 	struct crypto_acomp *tfm;
 	struct acomp_req *req;
-	struct scatterlist sg_src, sg_cmp, sg_dec;
+	struct scatterlist sg_src, sg_cmp, sg_dec, sg_fsrc, sg_fdst;
 	unsigned int clen = 0;
 	unsigned int dlen = 0;
 	int cret = -1, dret = -1;
@@ -133,6 +219,31 @@ static void test_acomp(const char *name)
 	       dret == 0 && dlen == SRC_LEN && !memcmp(src, dec, SRC_LEN),
 	       cret, dret);
 
+	if (!cret) {
+		u32 seed = rng_state;
+		int c, accepted = 0, damaged = 0, first_bad = -1;
+
+		for (c = 0; c < FUZZ_CASES; c++) {
+			unsigned int inlen = mutate(cmp, clen, c);
+			unsigned int flen = rnd() % (DEC_CAP + 1);
+			unsigned int bad;
+
+			memset(fdec, 0xAA, DEC_CAP + GUARD);
+			sg_init_one(&sg_fsrc, fbuf, inlen);
+			sg_init_one(&sg_fdst, fdec, DEC_CAP);
+			acomp_request_set_params(req, &sg_fsrc, &sg_fdst,
+						 inlen, flen);
+			if (!crypto_acomp_decompress(req))
+				accepted++;
+			bad = guard_damage(req->dlen);
+			if (bad && first_bad < 0)
+				first_bad = c;
+			damaged |= bad;
+		}
+		fuzz_report(name, "acomp", FUZZ_CASES, accepted, damaged,
+			    first_bad, seed);
+	}
+
 	acomp_request_free(req);
 	crypto_free_acomp(tfm);
 }
@@ -147,10 +258,14 @@ static int __init probe_init(void)
 	src = kmalloc(SRC_LEN, GFP_KERNEL);
 	cmp = kmalloc(CMP_CAP, GFP_KERNEL);
 	dec = kmalloc(DEC_CAP, GFP_KERNEL);
-	if (!src || !cmp || !dec) {
+	fbuf = kmalloc(CMP_CAP + GUARD, GFP_KERNEL);
+	fdec = kmalloc(DEC_CAP + GUARD, GFP_KERNEL);
+	if (!src || !cmp || !dec || !fbuf || !fdec) {
 		kfree(src);
 		kfree(cmp);
 		kfree(dec);
+		kfree(fbuf);
+		kfree(fdec);
 		return -ENOMEM;
 	}
 	fill_src();
@@ -167,6 +282,8 @@ static void __exit probe_exit(void)
 	kfree(src);
 	kfree(cmp);
 	kfree(dec);
+	kfree(fbuf);
+	kfree(fdec);
 }
 
 module_init(probe_init);
