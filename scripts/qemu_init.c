@@ -636,7 +636,8 @@ static void race_test(void)
 	 * 成功卸载就是 use-after-free，前面的 panic 已经证明过。
 	 */
 	{
-		long u = delete_module("zram_list", 0);
+		/* O_NONBLOCK：有引用时立即返回 -EBUSY，而不是等待 */
+		long u = delete_module("zram_list", 04000);
 
 		puts3("RACE unload=", u, " expected=-16\n");
 	}
