@@ -22,6 +22,11 @@ on:
         required: false
         type: string
         default: '20260828'
+      cross_from:
+        description: '跨 KMI 实测的源 KMI（空=不测）/ source KMI for the cross-KMI trial (empty = skip)'
+        required: false
+        type: string
+        default: ''
   workflow_call:
     inputs:
       kmis:
@@ -34,6 +39,11 @@ on:
         required: false
         type: string
         default: '20260828'
+      cross_from:
+        description: 'Source KMI for the cross-KMI trial (empty = skip)'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -266,6 +276,10 @@ jobs:
             --init "$GITHUB_WORKSPACE/qemu-out/init" \
             --mods "$MODS" \
             --out "$GITHUB_WORKSPACE/qemu-out/initramfs.cpio.gz"
+
+          # 跨 KMI 任务要用目标 KMI 自己的 zram/zram_list/zsmalloc 重拼 initramfs
+          rm -rf "$GITHUB_WORKSPACE/qemu-out/mods"
+          cp -r "$MODS" "$GITHUB_WORKSPACE/qemu-out/mods"
 
       - name: Upload boot inputs
         if: always()
@@ -536,4 +550,130 @@ jobs:
         with:
           name: qemu-console-${{ matrix.kmi }}
           path: qemu-console.log
+          if-no-files-found: warn
+
+  # 信息性：用 cross_from 的 DDK 编模块，改写成目标 KMI 的 vermagic 并去掉
+  # __versions，再在目标 KMI 里加载。zram-lkm 不是单二进制设计，所以只报告
+  # 不门禁；它回答的是“代码到底能不能跨 KMI 跑”。
+  cross:
+    name: Cross (${{ matrix.kmi }} <- ${{ inputs.cross_from }})
+    needs: [prepare, boot]
+    if: always() && inputs.cross_from != '' && needs.boot.result != 'cancelled'
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ylarod/ddk-min:${{ inputs.cross_from }}-${{ inputs.ddk_release }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download target boot inputs
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: qemu-${{ matrix.kmi }}
+          path: qemu-out
+
+      - name: Skip when the target build failed
+        if: steps.download.outcome != 'success'
+        run: echo "::notice::${{ matrix.kmi }} 没有产物，跳过跨 KMI / no artifact, skipping"
+
+      - name: Compile modules for the source KMI
+        if: steps.download.outcome == 'success'
+        env:
+          KMI: ${{ inputs.cross_from }}
+        run: |
+          set -euxo pipefail
+          KDIR="/opt/ddk/kdir/$KMI"
+          bash "$GITHUB_WORKSPACE/scripts/build_modules.sh" \
+            "$KMI" "$KDIR" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/out"
+          rm -rf /tmp/probe && mkdir -p /tmp/probe
+          cp -r "$GITHUB_WORKSPACE/src/compress_probe/." /tmp/probe/
+          make -C "$KDIR" M=/tmp/probe modules -j"$(nproc)"
+          ls -la /tmp/probe/compress_probe.ko
+
+      - name: Retarget to the target vermagic
+        if: steps.download.outcome == 'success'
+        run: |
+          set -euxo pipefail
+          REF=$(ls qemu-out/mods/10-lz4k-*.ko 2>/dev/null | head -1)
+          test -n "$REF"
+          VERMAGIC=$(python3 tools/rewrite_ko.py --print "$REF" | sed -n 's/^vermagic  *//p')
+          test -n "$VERMAGIC"
+          echo ">>> target vermagic: $VERMAGIC"
+
+          MODS="$GITHUB_WORKSPACE/cross-mods"
+          rm -rf "$MODS" && mkdir -p "$MODS"
+          # 目标 KMI 自己的 zram / zram_list / zsmalloc 保持不变
+          for f in qemu-out/mods/05-zsmalloc.ko qemu-out/mods/30-zram.ko qemu-out/mods/90-zram_list-*.ko; do
+            if [ -f "$f" ]; then cp "$f" "$MODS/"; fi
+          done
+          i=0
+          for f in out/*.ko; do
+            n=$(basename "$f" .ko)
+            case "$n" in
+              lz4k-*)       p=10 ;;
+              lz4kd-*)      p=11 ;;
+              lz4k_oplus-*) p=12 ;;
+              lz4hc-*)      p=20 ;;
+              842-*)        p=21 ;;
+              zstdn-*)      p=22 ;;
+              *)            i=$((i + 1)); p="8$i" ;;
+            esac
+            python3 tools/rewrite_ko.py --vermagic "$VERMAGIC" --drop-versions \
+              "$f" -o "$MODS/$p-$n-cross.ko"
+          done
+          python3 tools/rewrite_ko.py --vermagic "$VERMAGIC" --drop-versions \
+            /tmp/probe/compress_probe.ko -o "$MODS/99-compress_probe.ko"
+          ls -la "$MODS"
+
+          python3 "$GITHUB_WORKSPACE/scripts/mk_qemu_initramfs.py" \
+            --init qemu-out/init --mods "$MODS" \
+            --out qemu-out/initramfs.cpio.gz
+
+      - name: Install QEMU
+        if: steps.download.outcome == 'success'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm
+
+      - name: Boot
+        if: steps.download.outcome == 'success'
+        run: |
+          set -uo pipefail
+          timeout --signal=KILL 240 qemu-system-aarch64 \
+            -M virt -cpu max -m 2048 -smp 2 -nographic -no-reboot \
+            -kernel qemu-out/Image \
+            -initrd qemu-out/initramfs.cpio.gz \
+            -append "console=ttyAMA0 rdinit=/init panic=1 loglevel=7" \
+            > qemu-cross-console.log 2>&1 || true
+          echo "=== console tail ==="
+          tail -n 120 qemu-cross-console.log
+
+      - name: Report cross-KMI round-trip
+        if: steps.download.outcome == 'success'
+        run: |
+          set -uo pipefail
+          grep -a "FUNC " qemu-cross-console.log | tr -d '\r' | head -20 || true
+          if ! grep -aq QEMU_SMOKE_DONE qemu-cross-console.log; then
+            echo "::warning::跨 KMI 启动没有走完 / cross boot did not finish"
+          fi
+          for a in lz4k lz4kd lz4k_oplus lz4hc 842 zstdn zstdn_o; do
+            lines=$(grep -a "FUNC $a " qemu-cross-console.log | tr -d '\r' || true)
+            if [ -z "$lines" ]; then
+              echo "::warning::$a: no FUNC line"
+            elif echo "$lines" | grep -q "alloc=ok.*roundtrip=fail"; then
+              echo "::warning::$a: cross-KMI round-trip failed"
+            fi
+          done
+
+      - name: Upload cross console log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: qemu-cross-console-${{ matrix.kmi }}
+          path: qemu-cross-console.log
           if-no-files-found: warn
