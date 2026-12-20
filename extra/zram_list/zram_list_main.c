@@ -619,9 +619,17 @@ static __nocfi int zl_install(void)
 	 */
 	w = (u32 *)zl_tramp;
 	w[0] = first;			/* 被搬走的指令 */
-	w[1] = 0x58000051;		/* ldr x17, #8 */
-	w[2] = 0xD61F0220;		/* br  x17     */
-	((u64 *)&w[3])[0] = (u64)(zl_target + 4);
+	/*
+	 * 回到 target+4 必须用直接 b，不能用 br：BTI 只认函数入口的
+	 * landing pad，跳到 +4 会被 BTI 拦下（5.10 实测 "Bad mode --
+	 * BTI"）。trampoline 是按 ±128MB 内的范围分配的，b 一定够得着。
+	 * The return to target+4 must be a direct branch: BTI rejects an
+	 * indirect branch to a non-landing-pad address.
+	 */
+	w[1] = zl_enc_b((long)(zl_target + 4) - (long)((unsigned long)zl_tramp + 4));
+	w[2] = 0xd503201f;		/* nop */
+	w[3] = 0xd503201f;		/* nop */
+	w[4] = 0xd503201f;		/* nop */
 	w[5] = 0x58000051;		/* ldr x17, #8 */
 	w[6] = 0xD61F0220;		/* br  x17     */
 	((u64 *)&w[7])[0] = (u64)(unsigned long)zl_show;
